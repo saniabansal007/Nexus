@@ -1,4 +1,7 @@
 #include "MainWindow.hpp"
+#include "editor/FindReplaceBar.hpp"
+#include "editor/IEditorView.hpp"
+#include "editor/QScintillaEditor.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -8,24 +11,22 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemModel>
-#include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
-#include <QPlainTextEdit>
 #include <QPushButton>
+#include <QShortcut>
 #include <QStatusBar>
 #include <QTabWidget>
-#include <QTextDocument>
 #include <QToolBar>
 #include <QTreeView>
 #include <QUrl>
-#include <functional>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <functional>
 
 namespace forge::app {
 
@@ -77,7 +78,6 @@ bool MainWindow::openWorkspace(const forge::workspace::WorkspaceInfo& workspace)
         return false;
     }
 
-    // Close any tabs from a previous workspace.
     for (int i = editorTabs_->count() - 1; i >= 0; --i) {
         if (editorAt(i) != nullptr) {
             QWidget* w = editorTabs_->widget(i);
@@ -132,12 +132,53 @@ void MainWindow::setupMenusAndToolbar() {
     connect(saveAllAction_, &QAction::triggered, this, &MainWindow::saveAllFiles);
 
     fileMenu->addSeparator();
+    auto* closeTabAction = fileMenu->addAction(QStringLiteral("&Close Tab"));
+    closeTabAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
+    connect(closeTabAction, &QAction::triggered, this, &MainWindow::onCloseCurrentEditorTab);
+
     auto* exitAction = fileMenu->addAction(QStringLiteral("E&xit"));
     exitAction->setShortcut(QKeySequence::Quit);
     connect(exitAction, &QAction::triggered, this, &QWidget::close);
 
+    auto* editMenu = menuBar()->addMenu(QStringLiteral("&Edit"));
+    auto* findAction = editMenu->addAction(QStringLiteral("&Find..."));
+    findAction->setShortcut(QKeySequence::Find);
+    connect(findAction, &QAction::triggered, this, [this]() { findReplaceBar_->openFind(); });
+
+    auto* replaceAction = editMenu->addAction(QStringLiteral("&Replace..."));
+    replaceAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+H")));
+    connect(replaceAction, &QAction::triggered, this,
+            [this]() { findReplaceBar_->openReplace(); });
+
+    auto* findNextAction = editMenu->addAction(QStringLiteral("Find &Next"));
+    findNextAction->setShortcut(QKeySequence::FindNext);
+    connect(findNextAction, &QAction::triggered, this, [this]() {
+        if (auto* ed = editorAt(editorTabs_->currentIndex())) {
+            ed->findText(findReplaceBar_->query(), findReplaceBar_->isCaseSensitive(), true);
+        }
+    });
+
+    auto* findPrevAction = editMenu->addAction(QStringLiteral("Find &Previous"));
+    findPrevAction->setShortcut(QKeySequence::FindPrevious);
+    connect(findPrevAction, &QAction::triggered, this, [this]() {
+        if (auto* ed = editorAt(editorTabs_->currentIndex())) {
+            ed->findText(findReplaceBar_->query(), findReplaceBar_->isCaseSensitive(), false);
+        }
+    });
+
     auto* viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
     viewMenu->setObjectName(QStringLiteral("ViewMenu"));
+
+    auto* nextTabAction = viewMenu->addAction(QStringLiteral("Next Editor Tab"));
+    nextTabAction->setShortcuts(
+        {QKeySequence(QStringLiteral("Ctrl+Tab")), QKeySequence(QStringLiteral("Ctrl+PgDown"))});
+    connect(nextTabAction, &QAction::triggered, this, &MainWindow::onNextEditorTab);
+
+    auto* prevTabAction = viewMenu->addAction(QStringLiteral("Previous Editor Tab"));
+    prevTabAction->setShortcuts({QKeySequence(QStringLiteral("Ctrl+Shift+Tab")),
+                                 QKeySequence(QStringLiteral("Ctrl+PgUp"))});
+    connect(prevTabAction, &QAction::triggered, this, &MainWindow::onPreviousEditorTab);
+    viewMenu->addSeparator();
 
     auto* runMenu = menuBar()->addMenu(QStringLiteral("&Run"));
     auto* buildAction = runMenu->addAction(QStringLiteral("Build (Not Yet Implemented)"));
@@ -159,6 +200,7 @@ void MainWindow::setupMenusAndToolbar() {
     toolbar->addAction(newFileAction_);
     toolbar->addAction(newFolderAction_);
     toolbar->addAction(saveAction_);
+    toolbar->addAction(findAction);
     toolbar->addSeparator();
     toolbar->addAction(buildAction);
     toolbar->addAction(executeAction);
@@ -236,7 +278,15 @@ void MainWindow::setupFileExplorerDock() {
 }
 
 void MainWindow::setupCentralEditor() {
-    editorTabs_ = new QTabWidget(this);
+    auto* centralContainer = new QWidget(this);
+    auto* layout = new QVBoxLayout(centralContainer);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    findReplaceBar_ = new editor::FindReplaceBar(centralContainer);
+    findReplaceBar_->hide();
+
+    editorTabs_ = new QTabWidget(centralContainer);
     editorTabs_->setTabsClosable(true);
     editorTabs_->setMovable(true);
     editorTabs_->setDocumentMode(true);
@@ -244,15 +294,56 @@ void MainWindow::setupCentralEditor() {
     auto* welcome = makeReservedPanelNotice(
         QStringLiteral("FORGE Editor Area"),
         QStringLiteral("Open a workspace via File -> Open Workspace... and double-click a file "
-                       "in the Explorer to edit and save it here."),
+                       "in the Explorer to edit and save it here.\n\n"
+                       "Shortcuts: Ctrl+S (Save), Ctrl+F (Find), Ctrl+H (Replace), "
+                       "Ctrl+Tab / Ctrl+Shift+Tab (Switch Tabs), Ctrl+W (Close Tab)."),
         editorTabs_);
     editorTabs_->addTab(welcome, QStringLiteral("Welcome"));
+
+    connect(findReplaceBar_, &editor::FindReplaceBar::findRequested, this,
+            [this](const QString& query, bool caseSensitive, bool forward) {
+                auto* ed = editorAt(editorTabs_->currentIndex());
+                if (ed == nullptr) {
+                    return;
+                }
+                if (!ed->findText(query, caseSensitive, forward)) {
+                    statusBar()->showMessage(QStringLiteral("No match for '%1'").arg(query), 3000);
+                }
+            });
+
+    connect(findReplaceBar_, &editor::FindReplaceBar::replaceRequested, this,
+            [this](const QString& query, const QString& replacement, bool caseSensitive) {
+                auto* ed = editorAt(editorTabs_->currentIndex());
+                if (ed == nullptr) {
+                    return;
+                }
+                ed->replaceCurrent(query, replacement, caseSensitive);
+            });
+
+    connect(findReplaceBar_, &editor::FindReplaceBar::replaceAllRequested, this,
+            [this](const QString& query, const QString& replacement, bool caseSensitive) {
+                auto* ed = editorAt(editorTabs_->currentIndex());
+                if (ed == nullptr) {
+                    return;
+                }
+                const int count = ed->replaceAll(query, replacement, caseSensitive);
+                statusBar()->showMessage(
+                    QStringLiteral("Replaced %1 occurrence(s)").arg(count), 3000);
+            });
+
+    connect(findReplaceBar_, &editor::FindReplaceBar::closed, this, [this]() {
+        if (auto* ed = editorAt(editorTabs_->currentIndex())) {
+            ed->focusEditor();
+        }
+    });
 
     connect(editorTabs_, &QTabWidget::tabCloseRequested, this,
             &MainWindow::onEditorTabCloseRequested);
     connect(editorTabs_, &QTabWidget::currentChanged, this, &MainWindow::onEditorTabChanged);
 
-    setCentralWidget(editorTabs_);
+    layout->addWidget(findReplaceBar_);
+    layout->addWidget(editorTabs_, 1);
+    setCentralWidget(centralContainer);
 }
 
 void MainWindow::setupBottomPanelDock() {
@@ -461,6 +552,9 @@ void MainWindow::onRenameEntryRequested() {
     const int tabIndex = findTabIndexForPath(targetPath);
     if (tabIndex >= 0) {
         editorTabs_->setTabToolTip(tabIndex, updatedPath);
+        if (auto* ed = editorAt(tabIndex)) {
+            ed->configureForFile(updatedPath);
+        }
         updateTabTitle(tabIndex);
     }
     refreshExplorer();
@@ -601,36 +695,32 @@ bool MainWindow::openFileInEditor(const QString& filePath) {
         return false;
     }
 
-    auto* editor = new QPlainTextEdit(editorTabs_);
-    editor->setPlainText(QString::fromStdString(readResult.content));
-    editor->document()->setModified(false);
-    editor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    editor->setLineWrapMode(QPlainTextEdit::NoWrap);
+    editor::IEditorView* editor = new editor::QScintillaEditor(editorTabs_);
+    editor->configureForFile(filePath);
+    editor->setText(QString::fromStdString(readResult.content));
+    editor->setModified(false);
 
-    const int tabIndex =
-        editorTabs_->addTab(editor, QFileInfo(filePath).fileName());
+    const int tabIndex = editorTabs_->addTab(editor, QFileInfo(filePath).fileName());
     editorTabs_->setTabToolTip(tabIndex, filePath);
 
-    connect(editor->document(), &QTextDocument::modificationChanged, this,
-            [this, editor](bool /*modified*/) {
-                const int idx = editorTabs_->indexOf(editor);
-                if (idx >= 0) {
-                    updateTabTitle(idx);
-                }
-            });
-
-    connect(editor, &QPlainTextEdit::cursorPositionChanged, this, [this, editor]() {
-        if (editorTabs_->currentWidget() == editor) {
-            const auto cursor = editor->textCursor();
-            statusCursorLabel_->setText(
-                QStringLiteral("Ln %1, Col %2")
-                    .arg(cursor.blockNumber() + 1)
-                    .arg(cursor.positionInBlock() + 1));
+    connect(editor, &editor::IEditorView::modificationChanged, this, [this, editor](bool) {
+        const int idx = editorTabs_->indexOf(editor);
+        if (idx >= 0) {
+            updateTabTitle(idx);
         }
     });
 
+    connect(editor, &editor::IEditorView::cursorPositionChanged, this,
+            [this, editor](int line, int column) {
+                if (editorTabs_->currentWidget() == editor) {
+                    statusCursorLabel_->setText(
+                        QStringLiteral("Ln %1, Col %2").arg(line).arg(column));
+                }
+            });
+
     editorTabs_->setCurrentIndex(tabIndex);
     updateTabTitle(tabIndex);
+    editor->focusEditor();
     return true;
 }
 
@@ -642,7 +732,7 @@ bool MainWindow::saveAllFiles() {
     bool allSaved = true;
     for (int i = 0; i < editorTabs_->count(); ++i) {
         if (auto* editor = editorAt(i)) {
-            if (editor->document()->isModified() && !saveEditorTab(i)) {
+            if (editor->isModified() && !saveEditorTab(i)) {
                 allSaved = false;
             }
         }
@@ -657,7 +747,7 @@ bool MainWindow::saveEditorTab(int index) {
     }
 
     const QString filePath = editorTabs_->tabToolTip(index);
-    const std::string content = editor->toPlainText().toStdString();
+    const std::string content = editor->text().toStdString();
     const auto result = workspaceManager_.writeTextFile(filePath.toStdString(), content);
     if (!result.ok) {
         const QString msg = QString::fromStdString(result.error);
@@ -666,7 +756,7 @@ bool MainWindow::saveEditorTab(int index) {
         return false;
     }
 
-    editor->document()->setModified(false);
+    editor->setModified(false);
     updateTabTitle(index);
     statusBar()->showMessage(QStringLiteral("Saved %1").arg(QFileInfo(filePath).fileName()), 3000);
     return true;
@@ -674,7 +764,7 @@ bool MainWindow::saveEditorTab(int index) {
 
 bool MainWindow::confirmDiscardOrSaveTab(int index) {
     auto* editor = editorAt(index);
-    if (editor == nullptr || !editor->document()->isModified()) {
+    if (editor == nullptr || !editor->isModified()) {
         return true;
     }
 
@@ -708,7 +798,7 @@ void MainWindow::updateTabTitle(int index) {
         return;
     }
     const QString baseName = QFileInfo(editorTabs_->tabToolTip(index)).fileName();
-    const bool dirty = editor->document()->isModified();
+    const bool dirty = editor->isModified();
     editorTabs_->setTabText(index, dirty ? (QStringLiteral("*") + baseName) : baseName);
 
     if (index == editorTabs_->currentIndex()) {
@@ -725,8 +815,8 @@ int MainWindow::findTabIndexForPath(const QString& filePath) const {
     return -1;
 }
 
-QPlainTextEdit* MainWindow::editorAt(int index) const {
-    return qobject_cast<QPlainTextEdit*>(editorTabs_->widget(index));
+editor::IEditorView* MainWindow::editorAt(int index) const {
+    return qobject_cast<editor::IEditorView*>(editorTabs_->widget(index));
 }
 
 void MainWindow::onEditorTabCloseRequested(int index) {
@@ -743,7 +833,7 @@ void MainWindow::onEditorTabChanged(int index) {
     bool hasAnyDirty = false;
     for (int i = 0; i < editorTabs_->count(); ++i) {
         if (auto* ed = editorAt(i)) {
-            if (ed->document()->isModified()) {
+            if (ed->isModified()) {
                 hasAnyDirty = true;
                 break;
             }
@@ -752,14 +842,33 @@ void MainWindow::onEditorTabChanged(int index) {
     saveAllAction_->setEnabled(hasAnyDirty);
 
     if (auto* editor = editorAt(index)) {
-        saveAction_->setEnabled(editor->document()->isModified());
-        const auto cursor = editor->textCursor();
-        statusCursorLabel_->setText(QStringLiteral("Ln %1, Col %2")
-                                        .arg(cursor.blockNumber() + 1)
-                                        .arg(cursor.positionInBlock() + 1));
+        saveAction_->setEnabled(editor->isModified());
+        statusCursorLabel_->setText(
+            QStringLiteral("Ln %1, Col %2").arg(editor->cursorLine()).arg(editor->cursorColumn()));
     } else {
         saveAction_->setEnabled(false);
         statusCursorLabel_->setText(QStringLiteral("Ln 1, Col 1"));
+    }
+}
+
+void MainWindow::onNextEditorTab() {
+    const int count = editorTabs_->count();
+    if (count > 1) {
+        editorTabs_->setCurrentIndex((editorTabs_->currentIndex() + 1) % count);
+    }
+}
+
+void MainWindow::onPreviousEditorTab() {
+    const int count = editorTabs_->count();
+    if (count > 1) {
+        editorTabs_->setCurrentIndex((editorTabs_->currentIndex() - 1 + count) % count);
+    }
+}
+
+void MainWindow::onCloseCurrentEditorTab() {
+    const int idx = editorTabs_->currentIndex();
+    if (idx >= 0) {
+        onEditorTabCloseRequested(idx);
     }
 }
 

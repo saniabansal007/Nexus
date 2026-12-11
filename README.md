@@ -10,6 +10,7 @@ Currently required to build and run the skeleton:
 - C++20 compiler (`g++` 13+ or `clang++` 16+)
 - `cmake` (>= 3.22)
 - `qt6-base-dev` (Qt 6 Core, Widgets, Test)
+- `libqscintilla2-qt6-dev` (QScintilla2 for Qt 6 code editor widget)
 - Optional: `ninja-build`, `clang-format`, `clang-tidy`
 
 ## Build Instructions

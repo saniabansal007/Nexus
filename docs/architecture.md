@@ -18,7 +18,12 @@ FORGE is organized into focused C++20 modules so non-UI domain logic stays decou
 - **`MainWindow` (`MainWindow.hpp` / `MainWindow.cpp`)**: Top-level `QMainWindow` coordinating four UI regions without blocking the main event loop:
   1. **Menu Bar & Toolbar**: Provides `File -> Open Workspace...`, `View` dock toggles, and explicitly disabled placeholders for future `Build`, `Run`, `Start Debugger`, and `Collaborate` actions.
   2. **Left File Explorer Dock (`QDockWidget` + `QTreeView` + `QFileSystemModel`)**: Displays the active workspace header and directory tree. `QFileSystemModel` scans directories asynchronously on its own internal thread so browsing large folders does not freeze the UI.
-  3. **Central Editor Area (`QTabWidget`)**: Hosts a welcome tab and opens activated files in monospace `QPlainTextEdit` tabs.
+  3. **Central Editor Area (`QTabWidget` + `FindReplaceBar` + `IEditorView`)**: Hosts a welcome tab, a toggleable Find/Replace bar (`Ctrl+F` / `Ctrl+H`), and closable code-editor tabs behind the `IEditorView` interface (`src/app/editor/IEditorView.hpp`). The current implementation (`QScintillaEditor`) wraps **QScintilla2** (`libqscintilla2-qt6-dev`) for C++/CMake syntax highlighting, line numbers, current-line highlighting, 4-space auto-indentation, brace matching, and find/replace.
   4. **Bottom Panel Dock (`QDockWidget` + `QTabWidget`)**: Reserves dedicated `Terminal`, `Build Output`, and `Debugger` tabs for upcoming milestones.
   5. **Status Bar (`QStatusBar`)**: Shows the active workspace path and current editor cursor position (`Ln`, `Col`).
-- **Separation of Concerns**: Workspace path resolution and directory validation live in `forge_workspace` (`WorkspaceInfo::fromPath`, `WorkspaceInfo::hasValidRoot`), keeping filesystem rules independent of Qt Widgets.
+- **Separation of Concerns**: Workspace path resolution and directory validation live in `forge_workspace` (`WorkspaceInfo`, `WorkspaceManager`), keeping filesystem rules independent of Qt Widgets. Similarly, `MainWindow` interacts only with `IEditorView` so the QScintilla2 backend can be replaced later without changing the window shell.
+
+## Editor Dependency & Licensing Considerations
+
+- **Dependency**: `libqscintilla2-qt6-dev` (`2.14.1+dfsg-2` on Ubuntu 26.04, built against Qt 6.10).
+- **Licensing**: The underlying Scintilla engine is permissively licensed (MIT/BSD-style), while **QScintilla2** itself is dual-licensed by Riverbank Computing under **GNU GPL v3** or a commercial license. Linking `forge_app` against the open-source QScintilla2 package requires GPL v3 compatibility for distribution unless a commercial QScintilla2 license is obtained or `IEditorView` is swapped to an alternative backend (such as a custom `QPlainTextEdit` + `QSyntaxHighlighter` or MIT/LGPL editor component).

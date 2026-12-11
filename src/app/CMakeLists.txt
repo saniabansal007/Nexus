@@ -1,14 +1,22 @@
+find_package(QScintilla2 REQUIRED)
+
 qt_add_executable(forge_app
     main.cpp
     MainWindow.cpp
     MainWindow.hpp
     Theme.cpp
     Theme.hpp
+    editor/FindReplaceBar.cpp
+    editor/FindReplaceBar.hpp
+    editor/IEditorView.hpp
+    editor/QScintillaEditor.cpp
+    editor/QScintillaEditor.hpp
 )
 
 target_link_libraries(forge_app PRIVATE
     Qt6::Core
     Qt6::Widgets
+    QScintilla2::Qt6
     forge_workspace
     forge_process
     forge_execution

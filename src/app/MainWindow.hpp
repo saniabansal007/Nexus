@@ -10,10 +10,14 @@ class QDockWidget;
 class QFileSystemModel;
 class QLabel;
 class QModelIndex;
-class QPlainTextEdit;
 class QPoint;
 class QTabWidget;
 class QTreeView;
+
+namespace forge::app::editor {
+class FindReplaceBar;
+class IEditorView;
+} // namespace forge::app::editor
 
 namespace forge::app {
 
@@ -45,6 +49,9 @@ private slots:
     void onExplorerContextMenu(const QPoint& pos);
     void onEditorTabCloseRequested(int index);
     void onEditorTabChanged(int index);
+    void onNextEditorTab();
+    void onPreviousEditorTab();
+    void onCloseCurrentEditorTab();
 
 private:
     void setupMenusAndToolbar();
@@ -62,7 +69,7 @@ private:
     [[nodiscard]] bool confirmDiscardOrSaveAll();
     void updateTabTitle(int index);
     [[nodiscard]] int findTabIndexForPath(const QString& filePath) const;
-    [[nodiscard]] QPlainTextEdit* editorAt(int index) const;
+    [[nodiscard]] editor::IEditorView* editorAt(int index) const;
 
     forge::workspace::WorkspaceManager workspaceManager_;
 
@@ -76,6 +83,7 @@ private:
     QTreeView* explorerTree_{nullptr};
     QFileSystemModel* fileModel_{nullptr};
 
+    editor::FindReplaceBar* findReplaceBar_{nullptr};
     QTabWidget* editorTabs_{nullptr};
 
     QDockWidget* bottomDock_{nullptr};
