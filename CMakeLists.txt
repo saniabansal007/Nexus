@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(FORGE_BUILD_TESTS "Build FORGE unit and smoke tests" ON)
+option(FORGE_BUILD_LABS "Build Linux/POSIX systems lab experiments" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)
@@ -30,4 +31,8 @@ add_subdirectory(src/app)
 if(FORGE_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(FORGE_BUILD_LABS)
+    add_subdirectory(labs)
 endif()
