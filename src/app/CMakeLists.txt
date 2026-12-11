@@ -1,0 +1,19 @@
+qt_add_executable(forge_app
+    main.cpp
+    MainWindow.cpp
+    MainWindow.hpp
+)
+
+target_link_libraries(forge_app PRIVATE
+    Qt6::Core
+    Qt6::Widgets
+    forge_workspace
+    forge_process
+    forge_execution
+    forge_terminal
+    forge_debugger
+    forge_collab
+)
+
+target_compile_features(forge_app PRIVATE cxx_std_20)
+forge_enable_warnings(forge_app)
