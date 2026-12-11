@@ -1,6 +1,8 @@
 add_library(forge_workspace STATIC
     WorkspaceInfo.cpp
     WorkspaceInfo.hpp
+    WorkspaceManager.cpp
+    WorkspaceManager.hpp
 )
 
 target_include_directories(forge_workspace PUBLIC

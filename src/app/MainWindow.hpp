@@ -1,13 +1,17 @@
 #pragma once
 
-#include "workspace/WorkspaceInfo.hpp"
+#include "workspace/WorkspaceManager.hpp"
 
 #include <QMainWindow>
 
+class QAction;
+class QCloseEvent;
 class QDockWidget;
 class QFileSystemModel;
 class QLabel;
 class QModelIndex;
+class QPlainTextEdit;
+class QPoint;
 class QProcess;
 class QTabWidget;
 class QTreeView;
@@ -22,12 +26,24 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override = default;
 
-    void openWorkspace(const forge::workspace::WorkspaceInfo& workspace);
+    bool openWorkspace(const forge::workspace::WorkspaceInfo& workspace);
     [[nodiscard]] const forge::workspace::WorkspaceInfo& currentWorkspace() const noexcept;
+
+    bool openFileInEditor(const QString& filePath);
+    bool saveCurrentFile();
+    bool saveAllFiles();
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
 
 private slots:
     void onOpenWorkspaceRequested();
+    void onNewFileRequested();
+    void onNewFolderRequested();
+    void onRenameEntryRequested();
+    void onDeleteEntryRequested();
     void onExplorerItemActivated(const QModelIndex& index);
+    void onExplorerContextMenu(const QPoint& pos);
     void onEditorTabCloseRequested(int index);
     void onEditorTabChanged(int index);
 
@@ -39,10 +55,23 @@ private:
     void setupStatusBar();
     void updateWorkspacePresentation();
     void openQtFolderDialog();
-    void openFileInEditor(const QString& filePath);
 
-    forge::workspace::WorkspaceInfo workspace_;
+    [[nodiscard]] QString selectedExplorerDirectory() const;
+    [[nodiscard]] QString selectedExplorerEntryPath() const;
+    [[nodiscard]] bool saveEditorTab(int index);
+    [[nodiscard]] bool confirmDiscardOrSaveTab(int index);
+    [[nodiscard]] bool confirmDiscardOrSaveAll();
+    void updateTabTitle(int index);
+    [[nodiscard]] int findTabIndexForPath(const QString& filePath) const;
+    [[nodiscard]] QPlainTextEdit* editorAt(int index) const;
+
+    forge::workspace::WorkspaceManager workspaceManager_;
     QProcess* workspacePickerProcess_{nullptr};
+
+    QAction* newFileAction_{nullptr};
+    QAction* newFolderAction_{nullptr};
+    QAction* saveAction_{nullptr};
+    QAction* saveAllAction_{nullptr};
 
     QDockWidget* explorerDock_{nullptr};
     QLabel* workspaceHeaderLabel_{nullptr};
