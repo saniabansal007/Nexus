@@ -12,7 +12,6 @@ class QLabel;
 class QModelIndex;
 class QPlainTextEdit;
 class QPoint;
-class QProcess;
 class QTabWidget;
 class QTreeView;
 
@@ -54,7 +53,6 @@ private:
     void setupBottomPanelDock();
     void setupStatusBar();
     void updateWorkspacePresentation();
-    void openQtFolderDialog();
 
     [[nodiscard]] QString selectedExplorerDirectory() const;
     [[nodiscard]] QString selectedExplorerEntryPath() const;
@@ -66,7 +64,6 @@ private:
     [[nodiscard]] QPlainTextEdit* editorAt(int index) const;
 
     forge::workspace::WorkspaceManager workspaceManager_;
-    QProcess* workspacePickerProcess_{nullptr};
 
     QAction* newFileAction_{nullptr};
     QAction* newFolderAction_{nullptr};

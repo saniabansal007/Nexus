@@ -16,13 +16,13 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
-#include <QProcess>
 #include <QPushButton>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTextDocument>
 #include <QToolBar>
 #include <QTreeView>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -313,97 +313,37 @@ void MainWindow::updateWorkspacePresentation() {
 }
 
 void MainWindow::onOpenWorkspaceRequested() {
-    if (workspacePickerProcess_ != nullptr) {
-        return;
-    }
-
-    const QString psExe =
-        QStringLiteral("/mnt/c/windows/System32/WindowsPowerShell/v1.0/powershell.exe");
-    const bool hasWslInterop =
-        QFileInfo::exists(QStringLiteral("/proc/sys/fs/binfmt_misc/WSLInterop")) &&
-        QFileInfo::exists(psExe);
-
-    if (!hasWslInterop) {
-        openQtFolderDialog();
-        return;
-    }
-
-    workspacePickerProcess_ = new QProcess(this);
-    connect(workspacePickerProcess_,
-            qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this](int exitCode, QProcess::ExitStatus exitStatus) {
-                auto* proc = workspacePickerProcess_;
-                workspacePickerProcess_ = nullptr;
-                const QByteArray output = proc->readAllStandardOutput().trimmed();
-                proc->deleteLater();
-
-                if (exitStatus != QProcess::NormalExit || exitCode != 0) {
-                    openQtFolderDialog();
-                    return;
-                }
-                if (!output.isEmpty()) {
-                    openWorkspace(
-                        forge::workspace::WorkspaceInfo::fromExternalPath(output.toStdString()));
-                }
-            });
-
-    connect(workspacePickerProcess_, &QProcess::errorOccurred, this,
-            [this](QProcess::ProcessError /*error*/) {
-                if (workspacePickerProcess_ == nullptr) {
-                    return;
-                }
-                auto* proc = workspacePickerProcess_;
-                workspacePickerProcess_ = nullptr;
-                proc->deleteLater();
-                openQtFolderDialog();
-            });
-
-    const QString script = QStringLiteral(
-        "Add-Type -AssemblyName System.Windows.Forms; "
-        "Add-Type -AssemblyName System.Drawing; "
-        "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; "
-        "public static class Win32Fg { "
-        "[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); "
-        "}'; "
-        "$owner = New-Object System.Windows.Forms.Form; "
-        "$owner.TopMost = $true; "
-        "$owner.ShowInTaskbar = $false; "
-        "$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None; "
-        "$owner.Opacity = 0.0; "
-        "$owner.StartPosition = 'CenterScreen'; "
-        "$owner.Size = New-Object System.Drawing.Size(1, 1); "
-        "$owner.Show(); "
-        "$owner.Activate(); "
-        "[void][Win32Fg]::SetForegroundWindow($owner.Handle); "
-        "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
-        "$dlg.Description = 'Select FORGE Workspace Folder'; "
-        "$dlg.UseDescriptionForTitle = $true; "
-        "$dlg.ShowNewFolderButton = $true; "
-        "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
-        "  [Console]::Out.Write($dlg.SelectedPath) "
-        "}; "
-        "$owner.Close(); "
-        "$owner.Dispose()");
-
-    statusBar()->showMessage(QStringLiteral("Opening folder picker..."), 3000);
-    workspacePickerProcess_->start(
-        psExe, {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
-                QStringLiteral("-STA"), QStringLiteral("-Command"), script});
-}
-
-void MainWindow::openQtFolderDialog() {
     const QString initialDir =
         workspaceManager_.isOpen()
             ? QString::fromStdString(workspaceManager_.current().rootPath.string())
             : QDir::homePath();
-    const QString selectedDir = QFileDialog::getExistingDirectory(
-        this, QStringLiteral("Open Workspace"), initialDir,
-        QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
-    if (selectedDir.isEmpty()) {
+
+    QFileDialog dialog(this, QStringLiteral("Open Workspace"), initialDir);
+    dialog.setFileMode(QFileDialog::Directory);
+    dialog.setOption(QFileDialog::ShowDirsOnly, true);
+    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
+
+    QList<QUrl> sidebar = dialog.sidebarUrls();
+    for (const QString& driveRoot : {QStringLiteral("/mnt/c"), QStringLiteral("/mnt/d")}) {
+        if (QFileInfo::exists(driveRoot)) {
+            const QUrl url = QUrl::fromLocalFile(driveRoot);
+            if (!sidebar.contains(url)) {
+                sidebar.append(url);
+            }
+        }
+    }
+    dialog.setSidebarUrls(sidebar);
+
+    if (dialog.exec() != QDialog::Accepted) {
         return;
     }
 
-    openWorkspace(forge::workspace::WorkspaceInfo::fromPath(selectedDir.toStdString()));
+    const QStringList selected = dialog.selectedFiles();
+    if (selected.isEmpty() || selected.first().isEmpty()) {
+        return;
+    }
+
+    openWorkspace(forge::workspace::WorkspaceInfo::fromPath(selected.first().toStdString()));
 }
 
 QString MainWindow::selectedExplorerDirectory() const {
