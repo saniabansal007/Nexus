@@ -92,14 +92,18 @@ struct ExecutionRequest {
     std::filesystem::path executablePath;
     std::vector<std::string> arguments;
     std::string stdinData;
+    bool interactiveStdin{false};
     std::filesystem::path workingDirectory;
     forge::process::ResourceLimits limits{};
+    std::size_t maxCapturedBytes{1024ULL * 1024ULL};
 };
 
 struct ExecutionResult {
     ExecutionMetadata metadata;
     std::string stdoutText;
     std::string stderrText;
+    bool stdoutTruncated{false};
+    bool stderrTruncated{false};
 };
 
 [[nodiscard]] bool isTerminalState(JobState state) noexcept;

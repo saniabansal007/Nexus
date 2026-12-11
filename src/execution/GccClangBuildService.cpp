@@ -168,6 +168,7 @@ void GccClangBuildService::runBuildJob(BuildRequest request, BuildCallbacks call
         .executable = compilerPath->string(),
         .argv = std::move(argv),
         .workingDirectory = ws.current().rootPath,
+        .stdinData = {},
         .timeout = request.timeout,
     };
 

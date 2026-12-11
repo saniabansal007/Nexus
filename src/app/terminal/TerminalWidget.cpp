@@ -423,6 +423,26 @@ void TerminalWidget::stopShell() {
     statusLabel_->setText(QStringLiteral("Shell stopped"));
 }
 
+void TerminalWidget::runCommand(const std::string& commandLine) {
+    if (!pty_.isRunning()) {
+        startShell(workingDir_, selectedShell());
+    }
+    if (pty_.isRunning() && !commandLine.empty()) {
+        std::string payload = commandLine;
+        if (payload.back() != '\n') {
+            payload.push_back('\n');
+        }
+        pty_.writeInput(payload);
+    }
+    focusTerminal();
+}
+
+void TerminalWidget::focusTerminal() {
+    if (canvas_ != nullptr) {
+        canvas_->setFocus();
+    }
+}
+
 bool TerminalWidget::isShellRunning() const noexcept {
     return pty_.isRunning();
 }

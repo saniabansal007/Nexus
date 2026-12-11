@@ -42,6 +42,8 @@ public:
     void startShell(const std::filesystem::path& workingDirectory = {},
                     const std::string& shellPath = {});
     void stopShell();
+    void runCommand(const std::string& commandLine);
+    void focusTerminal();
 
     [[nodiscard]] bool isShellRunning() const noexcept;
     [[nodiscard]] std::string selectedShell() const;

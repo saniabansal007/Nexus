@@ -9,6 +9,8 @@ add_library(forge_execution STATIC
     GccClangBuildService.hpp
     IBuildService.hpp
     IExecutionService.hpp
+    LocalExecutionService.cpp
+    LocalExecutionService.hpp
     RequestValidator.cpp
     RequestValidator.hpp
 )

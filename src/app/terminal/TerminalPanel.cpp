@@ -47,6 +47,13 @@ TerminalWidget* TerminalPanel::addTerminalTab() {
     return term;
 }
 
+TerminalWidget* TerminalPanel::currentOrNewTerminal() {
+    if (auto* current = qobject_cast<TerminalWidget*>(tabs_->currentWidget())) {
+        return current;
+    }
+    return addTerminalTab();
+}
+
 void TerminalPanel::closeAllTerminals() {
     for (int i = tabs_->count() - 1; i >= 0; --i) {
         onTabCloseRequested(i);

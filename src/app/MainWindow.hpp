@@ -1,6 +1,7 @@
 #pragma once
 
 #include "execution/IBuildService.hpp"
+#include "execution/IExecutionService.hpp"
 #include "workspace/WorkspaceManager.hpp"
 
 #include <QMainWindow>
@@ -27,6 +28,7 @@ class TerminalPanel;
 
 namespace forge::app::execution {
 class BuildOutputWidget;
+class RunOutputWidget;
 } // namespace forge::app::execution
 
 namespace forge::app {
@@ -64,6 +66,9 @@ private slots:
     void onCloseCurrentEditorTab();
     void onBuildCurrentFileRequested();
     void onCancelBuildRequested();
+    void onRunInTerminalRequested();
+    void onRunBuiltExecutableRequested();
+    void onStopExecutionRequested();
 
 private:
     void setupMenusAndToolbar();
@@ -85,8 +90,10 @@ private:
 
     forge::workspace::WorkspaceManager workspaceManager_;
     std::unique_ptr<forge::execution::IBuildService> buildService_;
+    std::unique_ptr<forge::execution::IExecutionService> executionService_;
     forge::execution::JobId nextBuildJobId_{1};
     forge::execution::JobId activeBuildJobId_{0};
+    forge::execution::JobId activeExecutionJobId_{0};
     std::filesystem::path lastBuiltExecutable_;
 
     QAction* newFileAction_{nullptr};
@@ -94,6 +101,7 @@ private:
     QAction* saveAction_{nullptr};
     QAction* saveAllAction_{nullptr};
     QAction* buildAction_{nullptr};
+    QAction* executeAction_{nullptr};
 
     QDockWidget* explorerDock_{nullptr};
     QLabel* workspaceHeaderLabel_{nullptr};
@@ -107,6 +115,7 @@ private:
     QTabWidget* bottomTabs_{nullptr};
     terminal::TerminalPanel* terminalPanel_{nullptr};
     execution::BuildOutputWidget* buildOutputWidget_{nullptr};
+    execution::RunOutputWidget* runOutputWidget_{nullptr};
 
     QLabel* statusWorkspaceLabel_{nullptr};
     QLabel* statusCursorLabel_{nullptr};

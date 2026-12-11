@@ -88,7 +88,8 @@ private slots:
         const auto runRes = forge::process::ProcessRunner::run(
             {.executable = res.outputBinary.string(),
              .argv = {res.outputBinary.string()},
-             .workingDirectory = root});
+             .workingDirectory = root,
+             .stdinData = {}});
         QVERIFY(runRes.launched);
         QCOMPARE(runRes.exitCode, 0);
         QCOMPARE(runRes.stdoutText, std::string("BUILD_OK\n"));

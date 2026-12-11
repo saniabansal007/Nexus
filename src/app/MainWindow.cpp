@@ -4,7 +4,10 @@
 #include "editor/QScintillaEditor.hpp"
 #include "execution/BuildOutputWidget.hpp"
 #include "execution/GccClangBuildService.hpp"
+#include "execution/LocalExecutionService.hpp"
+#include "execution/RunOutputWidget.hpp"
 #include "terminal/TerminalPanel.hpp"
+#include "terminal/TerminalWidget.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -58,7 +61,8 @@ QWidget* makeReservedPanelNotice(const QString& title, const QString& descriptio
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
-      buildService_(std::make_unique<forge::execution::GccClangBuildService>()) {
+      buildService_(std::make_unique<forge::execution::GccClangBuildService>()),
+      executionService_(std::make_unique<forge::execution::LocalExecutionService>()) {
     resize(1280, 820);
     setDockNestingEnabled(true);
 
@@ -195,8 +199,13 @@ void MainWindow::setupMenusAndToolbar() {
     buildAction_ = runMenu->addAction(QStringLiteral("&Build Current File"));
     buildAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+B")));
     connect(buildAction_, &QAction::triggered, this, &MainWindow::onBuildCurrentFileRequested);
-    auto* executeAction = runMenu->addAction(QStringLiteral("Run (Not Yet Implemented)"));
-    executeAction->setEnabled(false);
+    executeAction_ = runMenu->addAction(QStringLiteral("&Run in Terminal"));
+    executeAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
+    connect(executeAction_, &QAction::triggered, this, &MainWindow::onRunInTerminalRequested);
+    auto* runInPanelAction = runMenu->addAction(QStringLiteral("Run in Output &Panel"));
+    runInPanelAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+R")));
+    connect(runInPanelAction, &QAction::triggered, this,
+            &MainWindow::onRunBuiltExecutableRequested);
     auto* debugAction = runMenu->addAction(QStringLiteral("Start Debugger (Not Yet Implemented)"));
     debugAction->setEnabled(false);
 
@@ -215,7 +224,7 @@ void MainWindow::setupMenusAndToolbar() {
     toolbar->addAction(findAction);
     toolbar->addSeparator();
     toolbar->addAction(buildAction_);
-    toolbar->addAction(executeAction);
+    toolbar->addAction(executeAction_);
     toolbar->addAction(debugAction);
     toolbar->addSeparator();
     toolbar->addAction(collabAction);
@@ -367,13 +376,30 @@ void MainWindow::setupBottomPanelDock() {
     bottomTabs_ = new QTabWidget(bottomDock_);
     terminalPanel_ = new terminal::TerminalPanel(bottomTabs_);
     buildOutputWidget_ = new execution::BuildOutputWidget(bottomTabs_);
+    runOutputWidget_ = new execution::RunOutputWidget(bottomTabs_);
     bottomTabs_->addTab(terminalPanel_, QStringLiteral("Terminal"));
     bottomTabs_->addTab(buildOutputWidget_, QStringLiteral("Build Output"));
+    bottomTabs_->addTab(runOutputWidget_, QStringLiteral("Run Output"));
 
     connect(buildOutputWidget_, &execution::BuildOutputWidget::buildRequested, this,
             &MainWindow::onBuildCurrentFileRequested);
     connect(buildOutputWidget_, &execution::BuildOutputWidget::cancelRequested, this,
             &MainWindow::onCancelBuildRequested);
+    connect(runOutputWidget_, &execution::RunOutputWidget::runRequested, this,
+            &MainWindow::onRunBuiltExecutableRequested);
+    connect(runOutputWidget_, &execution::RunOutputWidget::stopRequested, this,
+            &MainWindow::onStopExecutionRequested);
+    connect(runOutputWidget_, &execution::RunOutputWidget::sendStdinRequested, this,
+            [this](const QString& text) {
+                if (activeExecutionJobId_ != 0) {
+                    executionService_->writeStdin(activeExecutionJobId_, text.toStdString());
+                }
+            });
+    connect(runOutputWidget_, &execution::RunOutputWidget::closeStdinRequested, this, [this]() {
+        if (activeExecutionJobId_ != 0) {
+            executionService_->closeStdin(activeExecutionJobId_);
+        }
+    });
     bottomTabs_->addTab(
         makeReservedPanelNotice(
             QStringLiteral("Debugger"),
@@ -964,6 +990,109 @@ void MainWindow::onBuildCurrentFileRequested() {
 void MainWindow::onCancelBuildRequested() {
     if (activeBuildJobId_ != 0) {
         buildService_->cancelBuild(activeBuildJobId_);
+    }
+}
+
+void MainWindow::onRunInTerminalRequested() {
+    if (!workspaceManager_.isOpen() || lastBuiltExecutable_.empty()) {
+        QMessageBox::information(this, QStringLiteral("Run in Terminal"),
+                                 QStringLiteral("Build a C++ program first (Ctrl+B)."));
+        return;
+    }
+
+    auto quoteShellArg = [](const std::string& arg) {
+        std::string out = "'";
+        for (char c : arg) {
+            if (c == '\'') {
+                out += "'\\''";
+            } else {
+                out += c;
+            }
+        }
+        out += "'";
+        return out;
+    };
+
+    std::string cmd = quoteShellArg(lastBuiltExecutable_.string());
+    for (const auto& arg : runOutputWidget_->parsedArguments()) {
+        cmd += ' ';
+        cmd += quoteShellArg(arg);
+    }
+
+    bottomDock_->show();
+    bottomTabs_->setCurrentWidget(terminalPanel_);
+    if (auto* term = terminalPanel_->currentOrNewTerminal()) {
+        term->runCommand(cmd);
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Running in terminal: %1")
+            .arg(QString::fromStdString(lastBuiltExecutable_.filename().string())),
+        4000);
+}
+
+void MainWindow::onRunBuiltExecutableRequested() {
+    if (!workspaceManager_.isOpen() || lastBuiltExecutable_.empty()) {
+        QMessageBox::information(this, QStringLiteral("Run"),
+                                 QStringLiteral("Build a C++ program first (Ctrl+B)."));
+        return;
+    }
+
+    forge::execution::ExecutionRequest req;
+    req.jobId = nextBuildJobId_++;
+    req.workspaceRoot = workspaceManager_.current().rootPath;
+    req.executablePath = lastBuiltExecutable_;
+    req.arguments = runOutputWidget_->parsedArguments();
+    req.stdinData = runOutputWidget_->stdinText();
+    req.interactiveStdin = true;
+    req.workingDirectory = workspaceManager_.current().rootPath;
+
+    runOutputWidget_->clearOutput();
+    runOutputWidget_->setRunActive(true);
+    bottomTabs_->setCurrentWidget(runOutputWidget_);
+    executeAction_->setEnabled(false);
+
+    forge::execution::ExecutionCallbacks callbacks;
+    callbacks.onStdout = [this](forge::execution::JobId, std::string_view chunk) {
+        const QString text = QString::fromUtf8(chunk.data(), static_cast<qsizetype>(chunk.size()));
+        QMetaObject::invokeMethod(
+            this, [this, text]() { runOutputWidget_->appendStdout(text); },
+            Qt::QueuedConnection);
+    };
+    callbacks.onStderr = [this](forge::execution::JobId, std::string_view chunk) {
+        const QString text = QString::fromUtf8(chunk.data(), static_cast<qsizetype>(chunk.size()));
+        QMetaObject::invokeMethod(
+            this, [this, text]() { runOutputWidget_->appendStderr(text); },
+            Qt::QueuedConnection);
+    };
+    callbacks.onCompleted = [this](const forge::execution::ExecutionResult& result) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, result]() {
+                activeExecutionJobId_ = 0;
+                executeAction_->setEnabled(true);
+                runOutputWidget_->showExecutionResult(result);
+                statusBar()->showMessage(
+                    QStringLiteral("Program exited with code %1")
+                        .arg(result.metadata.exitStatus.exitCode),
+                    4000);
+            },
+            Qt::QueuedConnection);
+    };
+
+    std::string err;
+    activeExecutionJobId_ = req.jobId;
+    if (!executionService_->startExecution(req, std::move(callbacks), err)) {
+        activeExecutionJobId_ = 0;
+        executeAction_->setEnabled(true);
+        runOutputWidget_->setRunActive(false);
+        runOutputWidget_->appendStderr(QString::fromStdString(err + "\n"));
+        statusBar()->showMessage(QString::fromStdString(err), 4000);
+    }
+}
+
+void MainWindow::onStopExecutionRequested() {
+    if (activeExecutionJobId_ != 0) {
+        executionService_->cancelExecution(activeExecutionJobId_);
     }
 }
 

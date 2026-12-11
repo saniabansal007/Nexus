@@ -15,6 +15,8 @@ qt_add_executable(forge_app
     editor/QScintillaEditor.hpp
     execution/BuildOutputWidget.cpp
     execution/BuildOutputWidget.hpp
+    execution/RunOutputWidget.cpp
+    execution/RunOutputWidget.hpp
     terminal/TerminalPanel.cpp
     terminal/TerminalPanel.hpp
     terminal/TerminalWidget.cpp

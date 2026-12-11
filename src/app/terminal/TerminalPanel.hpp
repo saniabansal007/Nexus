@@ -19,6 +19,7 @@ public:
 
     void setWorkingDirectory(const std::filesystem::path& workingDirectory);
     TerminalWidget* addTerminalTab();
+    TerminalWidget* currentOrNewTerminal();
     void closeAllTerminals();
 
     [[nodiscard]] int tabCount() const;

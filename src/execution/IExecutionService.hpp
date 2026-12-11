@@ -22,6 +22,8 @@ public:
     [[nodiscard]] virtual bool startExecution(const ExecutionRequest& request,
                                               ExecutionCallbacks callbacks,
                                               std::string& errorOut) = 0;
+    virtual bool writeStdin(JobId jobId, std::string_view data) = 0;
+    virtual bool closeStdin(JobId jobId) = 0;
     virtual bool cancelExecution(JobId jobId) = 0;
 };
 

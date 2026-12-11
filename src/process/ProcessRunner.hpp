@@ -2,19 +2,50 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace forge::process {
 
+/// Thread-safe channel for feeding stdin and EOF to a running ProcessRunner child.
+class StdinChannel {
+public:
+    StdinChannel();
+    ~StdinChannel();
+
+    StdinChannel(const StdinChannel&) = delete;
+    StdinChannel& operator=(const StdinChannel&) = delete;
+
+    void write(std::string_view data);
+    void closeEof();
+
+    [[nodiscard]] int wakeupFd() const noexcept;
+    void drainWakeup() noexcept;
+    [[nodiscard]] std::string takePending(bool& eofRequestedOut);
+
+private:
+    void notify() noexcept;
+
+    std::mutex mutex_;
+    std::string pending_;
+    bool eofRequested_{false};
+    int wakeupPipe_[2]{-1, -1};
+};
+
 struct ProcessRunRequest {
+    static constexpr std::size_t kDefaultMaxCapturedBytes = 1024ULL * 1024ULL;
+
     std::string executable;
     std::vector<std::string> argv;
     std::filesystem::path workingDirectory;
+    std::string stdinData;
     std::chrono::milliseconds timeout{30'000};
+    std::size_t maxCapturedBytes{kDefaultMaxCapturedBytes};
 };
 
 struct ProcessRunResult {
@@ -24,6 +55,8 @@ struct ProcessRunResult {
     int termSignal{0};
     bool timedOut{false};
     bool cancelled{false};
+    bool stdoutTruncated{false};
+    bool stderrTruncated{false};
     int execErrno{0};
     std::string launchError;
     std::string stdoutText;
@@ -31,7 +64,8 @@ struct ProcessRunResult {
 };
 
 /// Executes a child process directly via fork + execvp (never a shell),
-/// streaming stdout/stderr and enforcing timeout and cancellation.
+/// feeding stdin (batch or interactive), streaming stdout/stderr, bounding
+/// captured memory, and enforcing timeout and cancellation.
 class ProcessRunner {
 public:
     using StreamCallback = std::function<void(std::string_view)>;
@@ -39,7 +73,8 @@ public:
     [[nodiscard]] static ProcessRunResult run(const ProcessRunRequest& request,
                                               std::atomic<bool>* cancelFlag = nullptr,
                                               StreamCallback onStdout = {},
-                                              StreamCallback onStderr = {});
+                                              StreamCallback onStderr = {},
+                                              StdinChannel* interactiveStdin = nullptr);
 };
 
 } // namespace forge::process
