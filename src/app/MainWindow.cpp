@@ -2,6 +2,8 @@
 #include "editor/FindReplaceBar.hpp"
 #include "editor/IEditorView.hpp"
 #include "editor/QScintillaEditor.hpp"
+#include "execution/BuildOutputWidget.hpp"
+#include "execution/GccClangBuildService.hpp"
 #include "terminal/TerminalPanel.hpp"
 
 #include <QAction>
@@ -54,7 +56,9 @@ QWidget* makeReservedPanelNotice(const QString& title, const QString& descriptio
 
 } // namespace
 
-MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+MainWindow::MainWindow(QWidget* parent)
+    : QMainWindow(parent),
+      buildService_(std::make_unique<forge::execution::GccClangBuildService>()) {
     resize(1280, 820);
     setDockNestingEnabled(true);
 
@@ -188,8 +192,9 @@ void MainWindow::setupMenusAndToolbar() {
     viewMenu->addSeparator();
 
     auto* runMenu = menuBar()->addMenu(QStringLiteral("&Run"));
-    auto* buildAction = runMenu->addAction(QStringLiteral("Build (Not Yet Implemented)"));
-    buildAction->setEnabled(false);
+    buildAction_ = runMenu->addAction(QStringLiteral("&Build Current File"));
+    buildAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+B")));
+    connect(buildAction_, &QAction::triggered, this, &MainWindow::onBuildCurrentFileRequested);
     auto* executeAction = runMenu->addAction(QStringLiteral("Run (Not Yet Implemented)"));
     executeAction->setEnabled(false);
     auto* debugAction = runMenu->addAction(QStringLiteral("Start Debugger (Not Yet Implemented)"));
@@ -209,7 +214,7 @@ void MainWindow::setupMenusAndToolbar() {
     toolbar->addAction(saveAction_);
     toolbar->addAction(findAction);
     toolbar->addSeparator();
-    toolbar->addAction(buildAction);
+    toolbar->addAction(buildAction_);
     toolbar->addAction(executeAction);
     toolbar->addAction(debugAction);
     toolbar->addSeparator();
@@ -361,13 +366,14 @@ void MainWindow::setupBottomPanelDock() {
 
     bottomTabs_ = new QTabWidget(bottomDock_);
     terminalPanel_ = new terminal::TerminalPanel(bottomTabs_);
+    buildOutputWidget_ = new execution::BuildOutputWidget(bottomTabs_);
     bottomTabs_->addTab(terminalPanel_, QStringLiteral("Terminal"));
-    bottomTabs_->addTab(
-        makeReservedPanelNotice(
-            QStringLiteral("Build Output"),
-            QStringLiteral("Reserved for compiler diagnostics and sandboxed execution output."),
-            bottomTabs_),
-        QStringLiteral("Build Output"));
+    bottomTabs_->addTab(buildOutputWidget_, QStringLiteral("Build Output"));
+
+    connect(buildOutputWidget_, &execution::BuildOutputWidget::buildRequested, this,
+            &MainWindow::onBuildCurrentFileRequested);
+    connect(buildOutputWidget_, &execution::BuildOutputWidget::cancelRequested, this,
+            &MainWindow::onCancelBuildRequested);
     bottomTabs_->addTab(
         makeReservedPanelNotice(
             QStringLiteral("Debugger"),
@@ -873,6 +879,91 @@ void MainWindow::onCloseCurrentEditorTab() {
     const int idx = editorTabs_->currentIndex();
     if (idx >= 0) {
         onEditorTabCloseRequested(idx);
+    }
+}
+
+void MainWindow::onBuildCurrentFileRequested() {
+    if (!workspaceManager_.isOpen()) {
+        QMessageBox::information(this, QStringLiteral("Build"),
+                                 QStringLiteral("Open a workspace first."));
+        return;
+    }
+
+    const int tabIdx = editorTabs_->currentIndex();
+    auto* editor = editorAt(tabIdx);
+    if (editor == nullptr) {
+        QMessageBox::information(this, QStringLiteral("Build"),
+                                 QStringLiteral("Open a C++ source file in the editor to build."));
+        return;
+    }
+
+    if (editor->isModified() && !saveEditorTab(tabIdx)) {
+        return;
+    }
+
+    const QString sourcePath = editorTabs_->tabToolTip(tabIdx);
+    const QFileInfo srcInfo(sourcePath);
+
+    forge::execution::BuildRequest req;
+    req.jobId = nextBuildJobId_++;
+    req.toolchain = buildOutputWidget_->selectedToolchain();
+    req.workspaceRoot = workspaceManager_.current().rootPath;
+    req.sourceFiles = {std::filesystem::path(sourcePath.toStdString())};
+    req.outputBinary = std::filesystem::path("build") / srcInfo.completeBaseName().toStdString();
+    req.cppStandard = buildOutputWidget_->selectedCppStandard();
+    req.debugSymbols = buildOutputWidget_->debugSymbolsEnabled();
+    req.extraFlags = {"-Wall", "-Wextra"};
+
+    buildOutputWidget_->clearOutput();
+    buildOutputWidget_->setBuildActive(true);
+    bottomTabs_->setCurrentWidget(buildOutputWidget_);
+    buildAction_->setEnabled(false);
+
+    forge::execution::BuildCallbacks callbacks;
+    callbacks.onCompilerOutput = [this](forge::execution::JobId, std::string_view chunk) {
+        const QString text = QString::fromUtf8(chunk.data(), static_cast<qsizetype>(chunk.size()));
+        QMetaObject::invokeMethod(
+            this, [this, text]() { buildOutputWidget_->appendOutput(text); },
+            Qt::QueuedConnection);
+    };
+    callbacks.onCompleted = [this](const forge::execution::BuildResult& result) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, result]() {
+                activeBuildJobId_ = 0;
+                buildAction_->setEnabled(true);
+                buildOutputWidget_->showBuildResult(result);
+                if (result.metadata.finalState == forge::execution::JobState::Completed) {
+                    lastBuiltExecutable_ = result.outputBinary;
+                    refreshExplorer();
+                    statusBar()->showMessage(
+                        QStringLiteral("Build succeeded: %1")
+                            .arg(QString::fromStdString(result.outputBinary.string())),
+                        4000);
+                } else {
+                    statusBar()->showMessage(
+                        QStringLiteral("Build failed (%1 diagnostic(s))")
+                            .arg(result.diagnostics.size()),
+                        4000);
+                }
+            },
+            Qt::QueuedConnection);
+    };
+
+    std::string err;
+    activeBuildJobId_ = req.jobId;
+    if (!buildService_->startBuild(req, std::move(callbacks), err)) {
+        activeBuildJobId_ = 0;
+        buildAction_->setEnabled(true);
+        buildOutputWidget_->setBuildActive(false);
+        buildOutputWidget_->appendOutput(QString::fromStdString(err + "\n"));
+        statusBar()->showMessage(QString::fromStdString(err), 4000);
+    }
+}
+
+void MainWindow::onCancelBuildRequested() {
+    if (activeBuildJobId_ != 0) {
+        buildService_->cancelBuild(activeBuildJobId_);
     }
 }
 

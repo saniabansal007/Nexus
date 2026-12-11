@@ -1,4 +1,6 @@
 add_library(forge_process STATIC
+    ProcessRunner.cpp
+    ProcessRunner.hpp
     ProcessTypes.cpp
     ProcessTypes.hpp
 )

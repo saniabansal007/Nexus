@@ -157,8 +157,12 @@ ValidationResult RequestValidator::validateExecutionRequest(const ExecutionReque
 
 std::vector<std::string> RequestValidator::buildCompilerArgv(const BuildRequest& request) {
     std::vector<std::string> argv;
-    argv.push_back(toolchainName(request.toolchain));
+    argv.push_back(request.compilerOverride.empty() ? toolchainName(request.toolchain)
+                                                    : request.compilerOverride.string());
     argv.push_back("-std=" + request.cppStandard);
+    if (request.debugSymbols) {
+        argv.push_back("-g");
+    }
     for (const auto& flag : request.extraFlags) {
         argv.push_back(flag);
     }

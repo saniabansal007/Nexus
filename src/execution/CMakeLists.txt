@@ -1,6 +1,12 @@
 add_library(forge_execution STATIC
+    CompilerConfig.cpp
+    CompilerConfig.hpp
+    DiagnosticParser.cpp
+    DiagnosticParser.hpp
     ExecutionTypes.cpp
     ExecutionTypes.hpp
+    GccClangBuildService.cpp
+    GccClangBuildService.hpp
     IBuildService.hpp
     IExecutionService.hpp
     RequestValidator.cpp

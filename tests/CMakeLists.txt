@@ -88,3 +88,17 @@ target_compile_features(forge_execution_api_tests PRIVATE cxx_std_20)
 forge_enable_warnings(forge_execution_api_tests)
 
 add_test(NAME forge_execution_api_test COMMAND forge_execution_api_tests)
+
+qt_add_executable(forge_build_service_tests
+    build_service_test.cpp
+)
+
+target_link_libraries(forge_build_service_tests PRIVATE
+    Qt6::Test
+    forge_execution
+)
+
+target_compile_features(forge_build_service_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_build_service_tests)
+
+add_test(NAME forge_build_service_test COMMAND forge_build_service_tests)

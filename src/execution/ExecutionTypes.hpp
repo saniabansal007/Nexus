@@ -72,7 +72,9 @@ struct BuildRequest {
     std::vector<std::filesystem::path> sourceFiles;
     std::filesystem::path outputBinary;
     std::string cppStandard{"c++20"};
+    bool debugSymbols{true};
     std::vector<std::string> extraFlags;
+    std::filesystem::path compilerOverride;
     std::chrono::milliseconds timeout{30'000};
 };
 
