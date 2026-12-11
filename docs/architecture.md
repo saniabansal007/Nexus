@@ -23,6 +23,17 @@ FORGE is organized into focused C++20 modules so non-UI domain logic stays decou
   5. **Status Bar (`QStatusBar`)**: Shows the active workspace path and current editor cursor position (`Ln`, `Col`).
 - **Separation of Concerns**: Workspace path resolution and directory validation live in `forge_workspace` (`WorkspaceInfo`, `WorkspaceManager`), keeping filesystem rules independent of Qt Widgets. Similarly, `MainWindow` interacts only with `IEditorView` so the QScintilla2 backend can be replaced later without changing the window shell.
 
+## Build & Execution Engine Internal API (`src/execution/`)
+
+- **Separation of Compilation and Execution**:
+  - `IBuildService` (`src/execution/IBuildService.hpp`) handles C++ compilation (`BuildRequest` -> `BuildResult` with structured `CompilerDiagnostic` items).
+  - `IExecutionService` (`src/execution/IExecutionService.hpp`) handles running compiled binaries (`ExecutionRequest` with `stdinData` and `ResourceLimits` -> `ExecutionResult` with `stdoutText`, `stderrText`, `ExitStatus`, and `ExecutionMetadata`).
+  - Keeping these behind abstract interfaces ensures UI widgets never spawn `g++`, `clang++`, or untrusted binaries directly on the UI thread.
+- **Job State Machine**:
+  - `JobStateMachine` enforces valid transitions across `QUEUED`, `BUILDING`, `RUNNING`, `COMPLETED`, `FAILED`, `TIMED_OUT`, and `CANCELLED`, recording `queuedAt`, `startedAt`, and `finishedAt` timestamps. Terminal states cannot transition further.
+- **No Shell String Construction**:
+  - `RequestValidator` validates workspace containment for all source, output, executable, and working-directory paths, restricts `cppStandard` (`c++17`, `c++20`, `c++23`), rejects compiler flags containing whitespace or shell metacharacters, and constructs explicit `argv` arrays (`buildCompilerArgv`) for `execvp`/`posix_spawn` rather than shell command strings.
+
 ## Editor Dependency & Licensing Considerations
 
 - **Dependency**: `libqscintilla2-qt6-dev` (`2.14.1+dfsg-2` on Ubuntu 26.04, built against Qt 6.10).

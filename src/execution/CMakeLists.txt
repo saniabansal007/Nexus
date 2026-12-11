@@ -1,6 +1,10 @@
 add_library(forge_execution STATIC
     ExecutionTypes.cpp
     ExecutionTypes.hpp
+    IBuildService.hpp
+    IExecutionService.hpp
+    RequestValidator.cpp
+    RequestValidator.hpp
 )
 
 target_include_directories(forge_execution PUBLIC

@@ -49,7 +49,7 @@ private slots:
         QCOMPARE(bp.line, static_cast<std::uint32_t>(12));
         QVERIFY(bp.enabled);
 
-        QCOMPARE(forge::execution::JobState::Idle, forge::execution::JobState::Idle);
+        QCOMPARE(forge::execution::JobState::Queued, forge::execution::JobState::Queued);
         QCOMPARE(forge::collab::ParticipantRole::Viewer, forge::collab::ParticipantRole::Viewer);
     }
 };
