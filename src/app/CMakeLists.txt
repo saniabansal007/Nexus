@@ -2,6 +2,8 @@ qt_add_executable(forge_app
     main.cpp
     MainWindow.cpp
     MainWindow.hpp
+    Theme.cpp
+    Theme.hpp
 )
 
 target_link_libraries(forge_app PRIVATE

@@ -11,6 +11,8 @@ struct WorkspaceInfo {
     std::filesystem::path rootPath;
 
     [[nodiscard]] bool hasValidRoot() const noexcept;
+    [[nodiscard]] static WorkspaceInfo fromPath(const std::filesystem::path& path);
+    [[nodiscard]] static WorkspaceInfo fromExternalPath(const std::string& rawPath);
 };
 
 [[nodiscard]] std::string moduleVersion() noexcept;

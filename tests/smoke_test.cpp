@@ -24,11 +24,15 @@ private slots:
         forge::workspace::WorkspaceInfo emptyWorkspace{};
         QVERIFY(!emptyWorkspace.hasValidRoot());
 
-        forge::workspace::WorkspaceInfo validWorkspace{
-            .name = "sample",
-            .rootPath = "/tmp/sample",
-        };
+        forge::workspace::WorkspaceInfo validWorkspace =
+            forge::workspace::WorkspaceInfo::fromPath("/tmp");
         QVERIFY(validWorkspace.hasValidRoot());
+        QCOMPARE(validWorkspace.name, std::string("tmp"));
+
+        forge::workspace::WorkspaceInfo windowsPathWorkspace =
+            forge::workspace::WorkspaceInfo::fromExternalPath("D:\\ide");
+        QCOMPARE(windowsPathWorkspace.rootPath, std::filesystem::path("/mnt/d/ide"));
+        QCOMPARE(windowsPathWorkspace.name, std::string("ide"));
     }
 
     void defaultLimitsAndConfigs() {
