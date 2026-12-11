@@ -286,6 +286,7 @@ done:
         }
     }
 
+    closeMasterFd();
     running_.store(false, std::memory_order_release);
     if (onExit_) {
         onExit_(exitCode, termSignal);

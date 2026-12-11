@@ -3,17 +3,33 @@
 #include "terminal/PtySession.hpp"
 #include "terminal/TerminalConfig.hpp"
 
+#include <QColor>
 #include <QFont>
 #include <QWidget>
+#include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 struct VTerm;
 struct VTermScreen;
 
+class QComboBox;
 class QLabel;
 class QPushButton;
 
 namespace forge::app::terminal {
+
+struct ScrollbackCell {
+    char32_t ch{U' '};
+    QColor fg{0xdc, 0xe0, 0xe8};
+    QColor bg{0x16, 0x18, 0x1c};
+    std::uint8_t width{1};
+    bool bold{false};
+    bool italic{false};
+    bool underline{false};
+};
 
 /// Interactive Linux PTY terminal panel rendered via libvterm.
 class TerminalWidget final : public QWidget {
@@ -23,11 +39,15 @@ public:
     explicit TerminalWidget(QWidget* parent = nullptr);
     ~TerminalWidget() override;
 
-    void startShell(const std::filesystem::path& workingDirectory = {});
+    void startShell(const std::filesystem::path& workingDirectory = {},
+                    const std::string& shellPath = {});
     void stopShell();
 
     [[nodiscard]] bool isShellRunning() const noexcept;
+    [[nodiscard]] std::string selectedShell() const;
+
     static int onVTermMoveCursor(int row, int col, int visible, void* user);
+    static int onVTermPushLine(int cols, const void* cellsPtr, void* user);
 
 signals:
     void shellExited(int exitCode, int termSignal);
@@ -38,9 +58,8 @@ private:
     void handlePtyOutput(const QByteArray& bytes);
     void handlePtyExit(int exitCode, int termSignal);
     void handleResizeGrid(int cols, int rows);
-    void sendRawInput(const char* data, std::size_t len);
+    void sendRawInput(const char* bytes, std::size_t len);
     void sendVTermKey(int vtermKey, int vtermMod);
-    void sendVTermChar(uint32_t codepoint, int vtermMod);
 
     static void onVTermOutput(const char* s, std::size_t len, void* user);
 
@@ -51,7 +70,12 @@ private:
 
     Canvas* canvas_{nullptr};
     QLabel* statusLabel_{nullptr};
+    QComboBox* shellSelector_{nullptr};
+    QPushButton* stopButton_{nullptr};
     QPushButton* restartButton_{nullptr};
+
+    std::deque<std::vector<ScrollbackCell>> scrollback_;
+    int scrollOffset_{0};
 
     int cols_{80};
     int rows_{24};

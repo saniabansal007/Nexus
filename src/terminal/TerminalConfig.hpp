@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace forge::terminal {
 
@@ -14,6 +15,8 @@ struct TerminalConfig {
     std::uint16_t rows{24};
 
     [[nodiscard]] static TerminalConfig withDefaultShell();
+    [[nodiscard]] static std::vector<std::string> availableShells();
+    [[nodiscard]] static bool isExecutableShell(const std::filesystem::path& path);
 };
 
 [[nodiscard]] std::string moduleVersion() noexcept;

@@ -13,6 +13,8 @@ qt_add_executable(forge_app
     editor/IEditorView.hpp
     editor/QScintillaEditor.cpp
     editor/QScintillaEditor.hpp
+    terminal/TerminalPanel.cpp
+    terminal/TerminalPanel.hpp
     terminal/TerminalWidget.cpp
     terminal/TerminalWidget.hpp
 )

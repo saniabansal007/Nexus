@@ -2,7 +2,7 @@
 #include "editor/FindReplaceBar.hpp"
 #include "editor/IEditorView.hpp"
 #include "editor/QScintillaEditor.hpp"
-#include "terminal/TerminalWidget.hpp"
+#include "terminal/TerminalPanel.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -93,8 +93,8 @@ bool MainWindow::openWorkspace(const forge::workspace::WorkspaceInfo& workspace)
     explorerTree_->setRootIndex(rootIndex);
 
     updateWorkspacePresentation();
-    if (terminalWidget_ != nullptr) {
-        terminalWidget_->startShell(workspaceManager_.current().rootPath);
+    if (terminalPanel_ != nullptr) {
+        terminalPanel_->setWorkingDirectory(workspaceManager_.current().rootPath);
     }
     statusBar()->showMessage(QStringLiteral("Opened workspace: %1").arg(rootPath), 4000);
     return true;
@@ -106,6 +106,9 @@ const forge::workspace::WorkspaceInfo& MainWindow::currentWorkspace() const noex
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (confirmDiscardOrSaveAll()) {
+        if (terminalPanel_ != nullptr) {
+            terminalPanel_->closeAllTerminals();
+        }
         event->accept();
     } else {
         event->ignore();
@@ -357,9 +360,8 @@ void MainWindow::setupBottomPanelDock() {
     bottomDock_->setMinimumHeight(180);
 
     bottomTabs_ = new QTabWidget(bottomDock_);
-    terminalWidget_ = new terminal::TerminalWidget(bottomTabs_);
-    terminalWidget_->startShell();
-    bottomTabs_->addTab(terminalWidget_, QStringLiteral("Terminal"));
+    terminalPanel_ = new terminal::TerminalPanel(bottomTabs_);
+    bottomTabs_->addTab(terminalPanel_, QStringLiteral("Terminal"));
     bottomTabs_->addTab(
         makeReservedPanelNotice(
             QStringLiteral("Build Output"),

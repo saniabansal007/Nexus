@@ -1,6 +1,6 @@
 #include "TerminalWidget.hpp"
 
-#include <QApplication>
+#include <QComboBox>
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -12,14 +12,32 @@
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <vterm.h>
 
 #include <algorithm>
-#include <array>
 #include <string>
 
 namespace forge::app::terminal {
+
+namespace {
+
+constexpr std::size_t kMaxScrollbackLines = 2000;
+
+int onVTermDamage(VTermRect /*rect*/, void* /*user*/) {
+    return 1;
+}
+
+int onVTermMoveCursorCallback(VTermPos pos, VTermPos /*oldpos*/, int visible, void* user) {
+    return TerminalWidget::onVTermMoveCursor(pos.row, pos.col, visible, user);
+}
+
+int onVTermPushLineCallback(int cols, const VTermScreenCell* cells, void* user) {
+    return TerminalWidget::onVTermPushLine(cols, cells, user);
+}
+
+} // namespace
 
 class TerminalWidget::Canvas final : public QWidget {
 public:
@@ -41,7 +59,6 @@ protected:
         QPainter painter(this);
         painter.setFont(font_);
         const QColor defaultBg(0x16, 0x18, 0x1c);
-        const QColor defaultFg(0xdc, 0xe0, 0xe8);
         painter.fillRect(rect(), defaultBg);
 
         if (owner_->screen_ == nullptr) {
@@ -49,14 +66,32 @@ protected:
         }
 
         const QFontMetrics fm(font_);
-        for (int row = 0; row < owner_->rows_; ++row) {
+        const int sbSize = static_cast<int>(owner_->scrollback_.size());
+        const int clampedOffset = std::clamp(owner_->scrollOffset_, 0, sbSize);
+
+        for (int visualRow = 0; visualRow < owner_->rows_; ++visualRow) {
+            const int virtualIndex = visualRow - clampedOffset;
+            if (virtualIndex < 0) {
+                const int sbIdx = sbSize + virtualIndex;
+                if (sbIdx >= 0 && sbIdx < sbSize) {
+                    const auto& line = owner_->scrollback_[static_cast<std::size_t>(sbIdx)];
+                    const int maxCol = std::min(owner_->cols_, static_cast<int>(line.size()));
+                    for (int col = 0; col < maxCol; ++col) {
+                        const auto& sc = line[static_cast<std::size_t>(col)];
+                        if (sc.width == 0) {
+                            continue;
+                        }
+                        drawCell(painter, fm, visualRow, col, sc.width, sc.ch, sc.fg, sc.bg,
+                                 sc.bold, sc.italic, sc.underline, defaultBg);
+                    }
+                }
+                continue;
+            }
+
             for (int col = 0; col < owner_->cols_; ++col) {
                 VTermScreenCell cell{};
-                VTermPos pos{.row = row, .col = col};
-                if (vterm_screen_get_cell(owner_->screen_, pos, &cell) == 0) {
-                    continue;
-                }
-                if (cell.width == 0) {
+                VTermPos pos{.row = virtualIndex, .col = col};
+                if (vterm_screen_get_cell(owner_->screen_, pos, &cell) == 0 || cell.width == 0) {
                     continue;
                 }
 
@@ -69,31 +104,15 @@ protected:
                     std::swap(fg, bg);
                 }
 
-                const int x = col * cellWidth_;
-                const int y = row * cellHeight_;
-                const int w = cellWidth_ * std::max(1, static_cast<int>(cell.width));
-                if (bg != defaultBg) {
-                    painter.fillRect(x, y, w, cellHeight_, bg);
-                }
-
-                if (cell.chars[0] != 0U) {
-                    QString text;
-                    for (std::size_t i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i] != 0U;
-                         ++i) {
-                        text.append(QChar::fromUcs4(cell.chars[i]));
-                    }
-                    QFont cellFont = font_;
-                    if (cell.attrs.bold != 0U) {
-                        cellFont.setBold(true);
-                    }
-                    painter.setFont(cellFont);
-                    painter.setPen(fg);
-                    painter.drawText(x, y + fm.ascent(), text);
-                }
+                const char32_t ch =
+                    cell.chars[0] != 0U ? static_cast<char32_t>(cell.chars[0]) : U' ';
+                drawCell(painter, fm, visualRow, col, static_cast<int>(cell.width), ch, fg, bg,
+                         cell.attrs.bold != 0U, cell.attrs.italic != 0U,
+                         cell.attrs.underline != 0U, defaultBg);
             }
         }
 
-        if (owner_->cursorVisible_ && owner_->cursorRow_ >= 0 &&
+        if (clampedOffset == 0 && owner_->cursorVisible_ && owner_->cursorRow_ >= 0 &&
             owner_->cursorRow_ < owner_->rows_ && owner_->cursorCol_ >= 0 &&
             owner_->cursorCol_ < owner_->cols_) {
             const int cx = owner_->cursorCol_ * cellWidth_;
@@ -119,7 +138,22 @@ protected:
         QWidget::mousePressEvent(event);
     }
 
+    void wheelEvent(QWheelEvent* event) override {
+        const int delta = event->angleDelta().y();
+        if (delta == 0) {
+            QWidget::wheelEvent(event);
+            return;
+        }
+        const int step = delta > 0 ? 3 : -3;
+        const int maxOffset = static_cast<int>(owner_->scrollback_.size());
+        owner_->scrollOffset_ = std::clamp(owner_->scrollOffset_ + step, 0, maxOffset);
+        update();
+        event->accept();
+    }
+
     void keyPressEvent(QKeyEvent* event) override {
+        owner_->scrollOffset_ = 0;
+
         const Qt::KeyboardModifiers mods = event->modifiers();
         const int key = event->key();
 
@@ -216,6 +250,33 @@ protected:
     }
 
 private:
+    void drawCell(QPainter& painter, const QFontMetrics& fm, int row, int col, int widthCells,
+                  char32_t ch, const QColor& fg, const QColor& bg, bool bold, bool italic,
+                  bool underline, const QColor& defaultBg) {
+        const int x = col * cellWidth_;
+        const int y = row * cellHeight_;
+        const int w = cellWidth_ * std::max(1, widthCells);
+        if (bg != defaultBg) {
+            painter.fillRect(x, y, w, cellHeight_, bg);
+        }
+
+        if (ch != U' ' && ch != 0) {
+            QFont cellFont = font_;
+            if (bold) {
+                cellFont.setBold(true);
+            }
+            if (italic) {
+                cellFont.setItalic(true);
+            }
+            if (underline) {
+                cellFont.setUnderline(true);
+            }
+            painter.setFont(cellFont);
+            painter.setPen(fg);
+            painter.drawText(x, y + fm.ascent(), QString::fromUcs4(&ch, 1));
+        }
+    }
+
     void updateCellMetrics() {
         const QFontMetrics fm(font_);
         cellWidth_ = std::max(6, fm.horizontalAdvance(QLatin1Char('M')));
@@ -228,18 +289,6 @@ private:
     int cellHeight_{16};
 };
 
-namespace {
-
-int onVTermDamage(VTermRect /*rect*/, void* /*user*/) {
-    return 1;
-}
-
-int onVTermMoveCursorCallback(VTermPos pos, VTermPos /*oldpos*/, int visible, void* user) {
-    return TerminalWidget::onVTermMoveCursor(pos.row, pos.col, visible, user);
-}
-
-} // namespace
-
 TerminalWidget::TerminalWidget(QWidget* parent) : QWidget(parent) {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -250,15 +299,34 @@ TerminalWidget::TerminalWidget(QWidget* parent) : QWidget(parent) {
         QStringLiteral("background-color: #1b1d21; border-bottom: 1px solid #2c313a;"));
     auto* headerLayout = new QHBoxLayout(header);
     headerLayout->setContentsMargins(8, 4, 8, 4);
+    headerLayout->setSpacing(6);
 
     statusLabel_ = new QLabel(QStringLiteral("Terminal: Idle"), header);
     statusLabel_->setStyleSheet(QStringLiteral("color: #9da5b4; border: none;"));
 
-    restartButton_ = new QPushButton(QStringLiteral("Restart Shell"), header);
+    shellSelector_ = new QComboBox(header);
+    shellSelector_->setToolTip(QStringLiteral("Select shell for this terminal"));
+    for (const auto& shell : forge::terminal::TerminalConfig::availableShells()) {
+        shellSelector_->addItem(QString::fromStdString(shell));
+    }
+    const auto defaultShell =
+        QString::fromStdString(forge::terminal::TerminalConfig::withDefaultShell().shellPath);
+    const int defaultIdx = shellSelector_->findText(defaultShell);
+    if (defaultIdx >= 0) {
+        shellSelector_->setCurrentIndex(defaultIdx);
+    }
+
+    stopButton_ = new QPushButton(QStringLiteral("Stop"), header);
+    stopButton_->setFlat(true);
+    stopButton_->setStyleSheet(QStringLiteral("padding: 2px 8px; color: #e06c75;"));
+
+    restartButton_ = new QPushButton(QStringLiteral("Restart"), header);
     restartButton_->setFlat(true);
     restartButton_->setStyleSheet(QStringLiteral("padding: 2px 8px; color: #dce0e8;"));
 
     headerLayout->addWidget(statusLabel_, 1);
+    headerLayout->addWidget(shellSelector_);
+    headerLayout->addWidget(stopButton_);
     headerLayout->addWidget(restartButton_);
 
     vterm_ = vterm_new(rows_, cols_);
@@ -275,7 +343,7 @@ TerminalWidget::TerminalWidget(QWidget* parent) : QWidget(parent) {
         .settermprop = nullptr,
         .bell = nullptr,
         .resize = nullptr,
-        .sb_pushline = nullptr,
+        .sb_pushline = &onVTermPushLineCallback,
         .sb_popline = nullptr,
         .sb_clear = nullptr,
     };
@@ -286,7 +354,9 @@ TerminalWidget::TerminalWidget(QWidget* parent) : QWidget(parent) {
     layout->addWidget(header);
     layout->addWidget(canvas_, 1);
 
-    connect(restartButton_, &QPushButton::clicked, this, [this]() { startShell(workingDir_); });
+    connect(stopButton_, &QPushButton::clicked, this, &TerminalWidget::stopShell);
+    connect(restartButton_, &QPushButton::clicked, this,
+            [this]() { startShell(workingDir_, selectedShell()); });
 }
 
 TerminalWidget::~TerminalWidget() {
@@ -298,16 +368,24 @@ TerminalWidget::~TerminalWidget() {
     }
 }
 
-void TerminalWidget::startShell(const std::filesystem::path& workingDirectory) {
+void TerminalWidget::startShell(const std::filesystem::path& workingDirectory,
+                                const std::string& shellPath) {
     workingDir_ = workingDirectory;
     pty_.stop();
 
+    scrollback_.clear();
+    scrollOffset_ = 0;
     vterm_screen_reset(screen_, 1);
     cursorRow_ = 0;
     cursorCol_ = 0;
     canvas_->update();
 
     auto cfg = forge::terminal::TerminalConfig::withDefaultShell();
+    if (!shellPath.empty()) {
+        cfg.shellPath = shellPath;
+    } else if (shellSelector_->count() > 0) {
+        cfg.shellPath = shellSelector_->currentText().toStdString();
+    }
     cfg.workingDirectory = workingDir_;
     cfg.columns = static_cast<std::uint16_t>(cols_);
     cfg.rows = static_cast<std::uint16_t>(rows_);
@@ -329,20 +407,28 @@ void TerminalWidget::startShell(const std::filesystem::path& workingDirectory) {
 
     if (ok) {
         statusLabel_->setText(
-            QStringLiteral("Shell running (%1)").arg(QString::fromStdString(cfg.shellPath)));
+            QStringLiteral("Running (%1)").arg(QString::fromStdString(cfg.shellPath)));
+        stopButton_->setEnabled(true);
         canvas_->setFocus();
     } else {
         statusLabel_->setText(
-            QStringLiteral("Failed to start shell: %1").arg(QString::fromStdString(error)));
+            QStringLiteral("Failed: %1").arg(QString::fromStdString(error)));
+        stopButton_->setEnabled(false);
     }
 }
 
 void TerminalWidget::stopShell() {
     pty_.stop();
+    stopButton_->setEnabled(false);
+    statusLabel_->setText(QStringLiteral("Shell stopped"));
 }
 
 bool TerminalWidget::isShellRunning() const noexcept {
     return pty_.isRunning();
+}
+
+std::string TerminalWidget::selectedShell() const {
+    return shellSelector_ != nullptr ? shellSelector_->currentText().toStdString() : std::string{};
 }
 
 void TerminalWidget::handlePtyOutput(const QByteArray& bytes) {
@@ -355,6 +441,7 @@ void TerminalWidget::handlePtyOutput(const QByteArray& bytes) {
 }
 
 void TerminalWidget::handlePtyExit(int exitCode, int termSignal) {
+    stopButton_->setEnabled(false);
     if (termSignal != 0) {
         statusLabel_->setText(
             QStringLiteral("Shell terminated by signal %1").arg(termSignal));
@@ -392,12 +479,6 @@ void TerminalWidget::sendVTermKey(int vtermKey, int vtermMod) {
     }
 }
 
-void TerminalWidget::sendVTermChar(uint32_t codepoint, int vtermMod) {
-    if (vterm_ != nullptr) {
-        vterm_keyboard_unichar(vterm_, codepoint, static_cast<VTermModifier>(vtermMod));
-    }
-}
-
 void TerminalWidget::onVTermOutput(const char* s, std::size_t len, void* user) {
     auto* self = static_cast<TerminalWidget*>(user);
     if (self != nullptr) {
@@ -411,6 +492,42 @@ int TerminalWidget::onVTermMoveCursor(int row, int col, int visible, void* user)
         self->cursorRow_ = row;
         self->cursorCol_ = col;
         self->cursorVisible_ = (visible != 0);
+    }
+    return 1;
+}
+
+int TerminalWidget::onVTermPushLine(int cols, const void* cellsPtr, void* user) {
+    auto* self = static_cast<TerminalWidget*>(user);
+    const auto* cells = static_cast<const VTermScreenCell*>(cellsPtr);
+    if (self == nullptr || cells == nullptr || self->screen_ == nullptr || cols <= 0) {
+        return 0;
+    }
+
+    std::vector<ScrollbackCell> line;
+    line.reserve(static_cast<std::size_t>(cols));
+    for (int i = 0; i < cols; ++i) {
+        VTermScreenCell c = cells[i];
+        vterm_screen_convert_color_to_rgb(self->screen_, &c.fg);
+        vterm_screen_convert_color_to_rgb(self->screen_, &c.bg);
+        QColor fg(c.fg.rgb.red, c.fg.rgb.green, c.fg.rgb.blue);
+        QColor bg(c.bg.rgb.red, c.bg.rgb.green, c.bg.rgb.blue);
+        if (c.attrs.reverse != 0U) {
+            std::swap(fg, bg);
+        }
+        line.push_back(ScrollbackCell{
+            .ch = c.chars[0] != 0U ? static_cast<char32_t>(c.chars[0]) : U' ',
+            .fg = fg,
+            .bg = bg,
+            .width = static_cast<std::uint8_t>(c.width),
+            .bold = c.attrs.bold != 0U,
+            .italic = c.attrs.italic != 0U,
+            .underline = c.attrs.underline != 0U,
+        });
+    }
+
+    self->scrollback_.push_back(std::move(line));
+    if (self->scrollback_.size() > kMaxScrollbackLines) {
+        self->scrollback_.pop_front();
     }
     return 1;
 }
