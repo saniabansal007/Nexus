@@ -23,6 +23,7 @@
 #include <QToolBar>
 #include <QTreeView>
 #include <QUrl>
+#include <functional>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -189,12 +190,18 @@ void MainWindow::setupFileExplorerDock() {
         QStringLiteral("color: #9da5b4; font-weight: 600; border: none;"));
     workspaceHeaderLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
+    auto* refreshBtn = new QPushButton(QStringLiteral("Refresh"), headerBar);
+    refreshBtn->setToolTip(QStringLiteral("Refresh file explorer"));
+    refreshBtn->setFlat(true);
+    refreshBtn->setStyleSheet(QStringLiteral("padding: 2px 6px; color: #9da5b4;"));
+
     auto* collapseAllBtn = new QPushButton(QStringLiteral("Collapse"), headerBar);
     collapseAllBtn->setToolTip(QStringLiteral("Collapse all folders"));
     collapseAllBtn->setFlat(true);
     collapseAllBtn->setStyleSheet(QStringLiteral("padding: 2px 6px; color: #9da5b4;"));
 
     headerLayout->addWidget(workspaceHeaderLabel_, 1);
+    headerLayout->addWidget(refreshBtn);
     headerLayout->addWidget(collapseAllBtn);
 
     fileModel_ = new QFileSystemModel(this);
@@ -212,6 +219,7 @@ void MainWindow::setupFileExplorerDock() {
         explorerTree_->hideColumn(col);
     }
 
+    connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshExplorer);
     connect(collapseAllBtn, &QPushButton::clicked, explorerTree_, &QTreeView::collapseAll);
     connect(explorerTree_, &QTreeView::activated, this, &MainWindow::onExplorerItemActivated);
     connect(explorerTree_, &QWidget::customContextMenuRequested, this,
@@ -391,6 +399,7 @@ void MainWindow::onNewFileRequested() {
         return;
     }
 
+    refreshExplorer();
     const QString createdPath = QString::fromStdString(result.path.string());
     explorerTree_->setCurrentIndex(fileModel_->index(createdPath));
     openFileInEditor(createdPath);
@@ -418,6 +427,7 @@ void MainWindow::onNewFolderRequested() {
         return;
     }
 
+    refreshExplorer();
     const QModelIndex createdIndex =
         fileModel_->index(QString::fromStdString(result.path.string()));
     explorerTree_->setCurrentIndex(createdIndex);
@@ -453,6 +463,8 @@ void MainWindow::onRenameEntryRequested() {
         editorTabs_->setTabToolTip(tabIndex, updatedPath);
         updateTabTitle(tabIndex);
     }
+    refreshExplorer();
+    explorerTree_->setCurrentIndex(fileModel_->index(updatedPath));
     statusBar()->showMessage(QStringLiteral("Renamed to %1").arg(updatedPath), 3000);
 }
 
@@ -480,13 +492,58 @@ void MainWindow::onDeleteEntryRequested() {
         return;
     }
 
-    const int tabIndex = findTabIndexForPath(targetPath);
-    if (tabIndex >= 0) {
-        QWidget* widget = editorTabs_->widget(tabIndex);
-        editorTabs_->removeTab(tabIndex);
-        widget->deleteLater();
+    for (int i = editorTabs_->count() - 1; i >= 0; --i) {
+        const QString tabPath = editorTabs_->tabToolTip(i);
+        if (tabPath == targetPath || tabPath.startsWith(targetPath + QLatin1Char('/'))) {
+            QWidget* widget = editorTabs_->widget(i);
+            editorTabs_->removeTab(i);
+            widget->deleteLater();
+        }
     }
+    refreshExplorer();
     statusBar()->showMessage(QStringLiteral("Deleted %1").arg(info.fileName()), 3000);
+}
+
+void MainWindow::refreshExplorer() {
+    if (!workspaceManager_.isOpen()) {
+        return;
+    }
+
+    QStringList expandedPaths;
+    std::function<void(const QModelIndex&)> collectExpanded = [&](const QModelIndex& parent) {
+        const int rows = fileModel_->rowCount(parent);
+        for (int r = 0; r < rows; ++r) {
+            const QModelIndex idx = fileModel_->index(r, 0, parent);
+            if (idx.isValid() && explorerTree_->isExpanded(idx)) {
+                expandedPaths.append(fileModel_->filePath(idx));
+                collectExpanded(idx);
+            }
+        }
+    };
+    collectExpanded(explorerTree_->rootIndex());
+
+    const QString rootPath =
+        QString::fromStdString(workspaceManager_.current().rootPath.string());
+    auto* oldModel = fileModel_;
+    fileModel_ = new QFileSystemModel(this);
+    fileModel_->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot);
+    const QModelIndex rootIndex = fileModel_->setRootPath(rootPath);
+
+    explorerTree_->setModel(fileModel_);
+    explorerTree_->setRootIndex(rootIndex);
+    for (int col = 1; col < fileModel_->columnCount(); ++col) {
+        explorerTree_->hideColumn(col);
+    }
+
+    for (const QString& path : expandedPaths) {
+        if (QFileInfo::exists(path)) {
+            explorerTree_->expand(fileModel_->index(path));
+        }
+    }
+
+    if (oldModel != nullptr) {
+        oldModel->deleteLater();
+    }
 }
 
 void MainWindow::onExplorerContextMenu(const QPoint& pos) {

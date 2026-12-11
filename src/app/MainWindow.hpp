@@ -53,6 +53,7 @@ private:
     void setupBottomPanelDock();
     void setupStatusBar();
     void updateWorkspacePresentation();
+    void refreshExplorer();
 
     [[nodiscard]] QString selectedExplorerDirectory() const;
     [[nodiscard]] QString selectedExplorerEntryPath() const;
