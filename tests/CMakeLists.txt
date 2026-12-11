@@ -60,3 +60,17 @@ target_compile_features(forge_editor_tests PRIVATE cxx_std_20)
 forge_enable_warnings(forge_editor_tests)
 
 add_test(NAME forge_editor_test COMMAND forge_editor_tests)
+
+qt_add_executable(forge_terminal_tests
+    terminal_test.cpp
+)
+
+target_link_libraries(forge_terminal_tests PRIVATE
+    Qt6::Test
+    forge_terminal
+)
+
+target_compile_features(forge_terminal_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_terminal_tests)
+
+add_test(NAME forge_terminal_test COMMAND forge_terminal_tests)

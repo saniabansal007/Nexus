@@ -19,6 +19,10 @@ class FindReplaceBar;
 class IEditorView;
 } // namespace forge::app::editor
 
+namespace forge::app::terminal {
+class TerminalWidget;
+} // namespace forge::app::terminal
+
 namespace forge::app {
 
 /// Main IDE desktop shell containing explorer, central editor, bottom panels, and status bar.
@@ -88,6 +92,7 @@ private:
 
     QDockWidget* bottomDock_{nullptr};
     QTabWidget* bottomTabs_{nullptr};
+    terminal::TerminalWidget* terminalWidget_{nullptr};
 
     QLabel* statusWorkspaceLabel_{nullptr};
     QLabel* statusCursorLabel_{nullptr};

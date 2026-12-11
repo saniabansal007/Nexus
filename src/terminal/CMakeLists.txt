@@ -1,4 +1,6 @@
 add_library(forge_terminal STATIC
+    PtySession.cpp
+    PtySession.hpp
     TerminalConfig.cpp
     TerminalConfig.hpp
 )

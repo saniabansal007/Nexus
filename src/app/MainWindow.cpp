@@ -2,6 +2,7 @@
 #include "editor/FindReplaceBar.hpp"
 #include "editor/IEditorView.hpp"
 #include "editor/QScintillaEditor.hpp"
+#include "terminal/TerminalWidget.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -92,6 +93,9 @@ bool MainWindow::openWorkspace(const forge::workspace::WorkspaceInfo& workspace)
     explorerTree_->setRootIndex(rootIndex);
 
     updateWorkspacePresentation();
+    if (terminalWidget_ != nullptr) {
+        terminalWidget_->startShell(workspaceManager_.current().rootPath);
+    }
     statusBar()->showMessage(QStringLiteral("Opened workspace: %1").arg(rootPath), 4000);
     return true;
 }
@@ -353,11 +357,9 @@ void MainWindow::setupBottomPanelDock() {
     bottomDock_->setMinimumHeight(180);
 
     bottomTabs_ = new QTabWidget(bottomDock_);
-    bottomTabs_->addTab(
-        makeReservedPanelNotice(
-            QStringLiteral("Terminal"),
-            QStringLiteral("Reserved for the Linux PTY integrated terminal."), bottomTabs_),
-        QStringLiteral("Terminal"));
+    terminalWidget_ = new terminal::TerminalWidget(bottomTabs_);
+    terminalWidget_->startShell();
+    bottomTabs_->addTab(terminalWidget_, QStringLiteral("Terminal"));
     bottomTabs_->addTab(
         makeReservedPanelNotice(
             QStringLiteral("Build Output"),

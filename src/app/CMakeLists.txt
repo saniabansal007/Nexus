@@ -1,4 +1,6 @@
 find_package(QScintilla2 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm)
 
 qt_add_executable(forge_app
     main.cpp
@@ -11,12 +13,15 @@ qt_add_executable(forge_app
     editor/IEditorView.hpp
     editor/QScintillaEditor.cpp
     editor/QScintillaEditor.hpp
+    terminal/TerminalWidget.cpp
+    terminal/TerminalWidget.hpp
 )
 
 target_link_libraries(forge_app PRIVATE
     Qt6::Core
     Qt6::Widgets
     QScintilla2::Qt6
+    PkgConfig::VTERM
     forge_workspace
     forge_process
     forge_execution
