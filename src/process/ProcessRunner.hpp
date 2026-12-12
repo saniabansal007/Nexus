@@ -57,6 +57,8 @@ struct ProcessRunResult {
     bool cancelled{false};
     bool stdoutTruncated{false};
     bool stderrTruncated{false};
+    pid_t rootPid{-1};
+    pid_t processGroupId{-1};
     int execErrno{0};
     std::string launchError;
     std::string stdoutText;

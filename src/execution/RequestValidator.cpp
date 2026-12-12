@@ -152,6 +152,20 @@ ValidationResult RequestValidator::validateExecutionRequest(const ExecutionReque
         }
     }
 
+    for (const auto& cleanupPath : request.cleanupPaths) {
+        std::filesystem::path resolvedCleanup;
+        if (const auto cleanRes =
+                validateWorkspaceAndResolve(request.workspaceRoot, cleanupPath, resolvedCleanup);
+            !cleanRes.ok) {
+            return {.ok = false, .error = "Invalid cleanupPath: " + cleanRes.error};
+        }
+        std::error_code ec;
+        const auto canonicalRoot = std::filesystem::weakly_canonical(request.workspaceRoot, ec);
+        if (!ec && resolvedCleanup == canonicalRoot) {
+            return {.ok = false, .error = "cleanupPaths cannot include workspaceRoot."};
+        }
+    }
+
     return {.ok = true, .error = {}};
 }
 

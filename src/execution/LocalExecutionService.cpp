@@ -104,6 +104,20 @@ void LocalExecutionService::runJob(ExecutionRequest request, ExecutionCallbacks 
     };
 
     auto finishWith = [&](JobState finalState, ExecutionResult result) {
+        // Clean up any workspace-scoped temporary files/directories regardless of outcome.
+        if (!request.cleanupPaths.empty()) {
+            forge::workspace::WorkspaceManager cleanupWs;
+            if (cleanupWs.open(forge::workspace::WorkspaceInfo::fromPath(request.workspaceRoot)).ok) {
+                for (const auto& path : request.cleanupPaths) {
+                    const auto resolved = cleanupWs.resolveInsideWorkspace(path);
+                    if (resolved.ok) {
+                        std::error_code removeEc;
+                        std::filesystem::remove_all(resolved.path, removeEc);
+                    }
+                }
+            }
+        }
+
         if (!isTerminalState(stateMachine.state())) {
             emitState(finalState);
         }
@@ -200,6 +214,8 @@ void LocalExecutionService::runJob(ExecutionRequest request, ExecutionCallbacks 
     execRes.stderrText = std::move(procRes.stderrText);
     execRes.stdoutTruncated = procRes.stdoutTruncated;
     execRes.stderrTruncated = procRes.stderrTruncated;
+    execRes.metadata.rootPid = procRes.rootPid;
+    execRes.metadata.processGroupId = procRes.processGroupId;
     execRes.metadata.exitStatus = ExitStatus{
         .exitedNormally = procRes.exitedNormally,
         .exitCode = procRes.exitCode,

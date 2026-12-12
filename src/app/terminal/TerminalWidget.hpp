@@ -6,6 +6,7 @@
 #include <QColor>
 #include <QFont>
 #include <QWidget>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -41,24 +42,30 @@ public:
 
     void startShell(const std::filesystem::path& workingDirectory = {},
                     const std::string& shellPath = {});
+    void runSupervisedProgram(const std::filesystem::path& executable,
+                              const std::vector<std::string>& args = {},
+                              const std::filesystem::path& workingDirectory = {});
     void stopShell();
     void runCommand(const std::string& commandLine);
     void focusTerminal();
 
     [[nodiscard]] bool isShellRunning() const noexcept;
     [[nodiscard]] std::string selectedShell() const;
+    [[nodiscard]] std::chrono::milliseconds selectedTimeout() const;
 
     static int onVTermMoveCursor(int row, int col, int visible, void* user);
     static int onVTermPushLine(int cols, const void* cellsPtr, void* user);
 
 signals:
-    void shellExited(int exitCode, int termSignal);
+    void shellExited(const forge::terminal::PtyExitInfo& info);
 
 private:
     class Canvas;
 
+    void startSession(const forge::terminal::TerminalConfig& cfg, const QString& runningLabel);
     void handlePtyOutput(const QByteArray& bytes);
-    void handlePtyExit(int exitCode, int termSignal);
+    void handlePtyExit(const forge::terminal::PtyExitInfo& info);
+    void handleForegroundFinished(const forge::terminal::ForegroundJobResult& res);
     void handleResizeGrid(int cols, int rows);
     void sendRawInput(const char* bytes, std::size_t len);
     void sendVTermKey(int vtermKey, int vtermMod);
@@ -73,8 +80,10 @@ private:
     Canvas* canvas_{nullptr};
     QLabel* statusLabel_{nullptr};
     QComboBox* shellSelector_{nullptr};
+    QComboBox* timeoutSelector_{nullptr};
     QPushButton* stopButton_{nullptr};
     QPushButton* restartButton_{nullptr};
+    std::chrono::steady_clock::time_point sessionStartedAt_{};
 
     std::deque<std::vector<ScrollbackCell>> scrollback_;
     int scrollOffset_{0};

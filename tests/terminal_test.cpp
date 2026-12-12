@@ -7,9 +7,11 @@
 #include <csignal>
 #include <filesystem>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -18,8 +20,7 @@ struct SessionCapture {
     std::condition_variable cv;
     std::string output;
     bool exited{false};
-    int exitCode{-1};
-    int termSignal{-1};
+    forge::terminal::PtyExitInfo exitInfo{};
 
     bool waitForOutput(std::string_view needle, std::chrono::milliseconds timeout) {
         std::unique_lock lock(mutex);
@@ -42,6 +43,25 @@ std::size_t countOpenFileDescriptors() {
         ++count;
     }
     return count;
+}
+
+std::vector<pid_t> parsePids(const std::string& output) {
+    std::vector<pid_t> pids;
+    const auto pos = output.find("PIDS:");
+    if (pos == std::string::npos) {
+        return pids;
+    }
+    const auto end = output.find_first_of("\r\n", pos);
+    const std::string slice =
+        output.substr(pos + 5, end == std::string::npos ? std::string::npos : end - (pos + 5));
+    std::stringstream ss(slice);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) {
+            pids.push_back(static_cast<pid_t>(std::stol(tok)));
+        }
+    }
+    return pids;
 }
 
 } // namespace
@@ -77,12 +97,11 @@ private slots:
                 }
                 cap.cv.notify_all();
             },
-            [&](int code, int sig) {
+            [&](const forge::terminal::PtyExitInfo& info) {
                 {
                     std::scoped_lock lock(cap.mutex);
                     cap.exited = true;
-                    cap.exitCode = code;
-                    cap.termSignal = sig;
+                    cap.exitInfo = info;
                 }
                 cap.cv.notify_all();
             },
@@ -117,18 +136,16 @@ private slots:
                 }
                 cap.cv.notify_all();
             },
-            [&](int code, int sig) {
+            [&](const forge::terminal::PtyExitInfo& info) {
                 {
                     std::scoped_lock lock(cap.mutex);
                     cap.exited = true;
-                    cap.exitCode = code;
-                    cap.termSignal = sig;
+                    cap.exitInfo = info;
                 }
                 cap.cv.notify_all();
             },
             err));
 
-        // Interactive read loop responding to stdin over PTY and emitting ANSI SGR color.
         QVERIFY(session.writeInput(
             "bash -c 'printf \"NAME?> \"; IFS= read -r n; printf \"\\033[32mHI:%s\\033[0m\\n\" \"$n\"'\n"));
         QVERIFY(cap.waitForOutput("NAME?> ", std::chrono::milliseconds(3000)));
@@ -159,12 +176,11 @@ private slots:
                 }
                 cap.cv.notify_all();
             },
-            [&](int code, int sig) {
+            [&](const forge::terminal::PtyExitInfo& info) {
                 {
                     std::scoped_lock lock(cap.mutex);
                     cap.exited = true;
-                    cap.exitCode = code;
-                    cap.termSignal = sig;
+                    cap.exitInfo = info;
                 }
                 cap.cv.notify_all();
             },
@@ -194,12 +210,11 @@ private slots:
                 }
                 cap.cv.notify_all();
             },
-            [&](int code, int sig) {
+            [&](const forge::terminal::PtyExitInfo& info) {
                 {
                     std::scoped_lock lock(cap.mutex);
                     cap.exited = true;
-                    cap.exitCode = code;
-                    cap.termSignal = sig;
+                    cap.exitInfo = info;
                 }
                 cap.cv.notify_all();
             },
@@ -234,12 +249,11 @@ private slots:
                 }
                 cap.cv.notify_all();
             },
-            [&](int code, int sig) {
+            [&](const forge::terminal::PtyExitInfo& info) {
                 {
                     std::scoped_lock lock(cap.mutex);
                     cap.exited = true;
-                    cap.exitCode = code;
-                    cap.termSignal = sig;
+                    cap.exitInfo = info;
                 }
                 cap.cv.notify_all();
             },
@@ -250,8 +264,8 @@ private slots:
 
         QVERIFY(session.writeInput("exit 7\n"));
         QVERIFY(cap.waitForExit(std::chrono::milliseconds(3000)));
-        QCOMPARE(cap.exitCode, 7);
-        QCOMPARE(cap.termSignal, 0);
+        QCOMPARE(cap.exitInfo.exitCode, 7);
+        QCOMPARE(cap.exitInfo.termSignal, 0);
 
         int status = 0;
         const pid_t leftover = ::waitpid(pid, &status, WNOHANG);
@@ -276,12 +290,11 @@ private slots:
                 }
                 cap.cv.notify_all();
             },
-            [&](int code, int sig) {
+            [&](const forge::terminal::PtyExitInfo& info) {
                 {
                     std::scoped_lock lock(cap.mutex);
                     cap.exited = true;
-                    cap.exitCode = code;
-                    cap.termSignal = sig;
+                    cap.exitInfo = info;
                 }
                 cap.cv.notify_all();
             },
@@ -292,13 +305,237 @@ private slots:
         QCOMPARE(::kill(pid, SIGKILL), 0);
 
         QVERIFY(cap.waitForExit(std::chrono::milliseconds(3000)));
-        QCOMPARE(cap.termSignal, SIGKILL);
+        QCOMPARE(cap.exitInfo.termSignal, SIGKILL);
         QVERIFY(!session.isRunning());
 
         int status = 0;
         const pid_t leftover = ::waitpid(pid, &status, WNOHANG);
         QCOMPARE(leftover, -1);
         QCOMPARE(errno, ECHILD);
+    }
+
+    void supervisedCommandTimeoutTerminatesCleanly() {
+        forge::terminal::PtySession session;
+        SessionCapture cap;
+
+        forge::terminal::TerminalConfig cfg;
+        cfg.commandArgs = {"/bin/sh", "-c", "sleep 10"};
+        cfg.timeout = std::chrono::milliseconds(200);
+
+        std::string err;
+        QVERIFY(session.start(
+            cfg,
+            [&](std::string_view bytes) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.output.append(bytes);
+                }
+                cap.cv.notify_all();
+            },
+            [&](const forge::terminal::PtyExitInfo& info) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.exited = true;
+                    cap.exitInfo = info;
+                }
+                cap.cv.notify_all();
+            },
+            err));
+
+        const pid_t pid = session.childPid();
+        QVERIFY(pid > 0);
+        QVERIFY(cap.waitForExit(std::chrono::milliseconds(3000)));
+        QVERIFY(cap.exitInfo.timedOut);
+        QVERIFY(!session.isRunning());
+
+        int status = 0;
+        QCOMPARE(::waitpid(pid, &status, WNOHANG), -1);
+        QCOMPARE(errno, ECHILD);
+    }
+
+    void supervisedCommandKillsForkedChildrenOnStop() {
+        forge::terminal::PtySession session;
+        SessionCapture cap;
+
+        forge::terminal::TerminalConfig cfg;
+        cfg.commandArgs = {
+            "/bin/sh", "-c",
+            "sleep 30 & p1=$!; sleep 30 & p2=$!; echo \"PIDS:$p1,$p2\"; sleep 30"};
+        cfg.timeout = std::chrono::milliseconds(10'000);
+
+        std::string err;
+        QVERIFY(session.start(
+            cfg,
+            [&](std::string_view bytes) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.output.append(bytes);
+                }
+                cap.cv.notify_all();
+            },
+            [&](const forge::terminal::PtyExitInfo& info) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.exited = true;
+                    cap.exitInfo = info;
+                }
+                cap.cv.notify_all();
+            },
+            err));
+
+        QVERIFY(cap.waitForOutput("PIDS:", std::chrono::milliseconds(3000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto pids = parsePids(cap.output);
+        QCOMPARE(pids.size(), static_cast<std::size_t>(2));
+
+        session.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        for (const pid_t childPid : pids) {
+            QCOMPARE(::kill(childPid, 0), -1);
+            QCOMPARE(errno, ESRCH);
+        }
+    }
+
+    void foregroundTimeoutKeepsBashAliveForSubsequentCommands() {
+        forge::terminal::PtySession session;
+        SessionCapture cap;
+
+        forge::terminal::TerminalConfig cfg;
+        cfg.shellPath = "/bin/bash";
+        cfg.workingDirectory = "/tmp";
+
+        std::string err;
+        QVERIFY(session.start(
+            cfg,
+            [&](std::string_view bytes) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.output.append(bytes);
+                }
+                cap.cv.notify_all();
+            },
+            [&](const forge::terminal::PtyExitInfo& info) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.exited = true;
+                    cap.exitInfo = info;
+                }
+                cap.cv.notify_all();
+            },
+            err));
+
+        const pid_t shellPid = session.childPid();
+        QVERIFY(shellPid > 0);
+
+        std::mutex fgMutex;
+        std::condition_variable fgCv;
+        bool fgDone = false;
+        forge::terminal::ForegroundJobResult fgRes{};
+
+        // Run `sleep 100` with a 5-second timeout in the persistent Bash session.
+        QVERIFY(session.runForegroundCommand(
+            "sleep 100", std::chrono::milliseconds(5000),
+            [&](const forge::terminal::ForegroundJobResult& res) {
+                {
+                    std::scoped_lock lock(fgMutex);
+                    fgDone = true;
+                    fgRes = res;
+                }
+                fgCv.notify_all();
+            }));
+
+        {
+            std::unique_lock lock(fgMutex);
+            QVERIFY(fgCv.wait_for(lock, std::chrono::milliseconds(8000), [&]() { return fgDone; }));
+        }
+        QVERIFY(fgRes.timedOut);
+        QVERIFY(!fgRes.cancelled);
+        QVERIFY(session.isRunning());
+        QCOMPARE(session.childPid(), shellPid);
+
+        // Verify subsequent commands work in the exact same Bash session.
+        QVERIFY(session.writeInput("echo hello\n"));
+        QVERIFY(cap.waitForOutput("hello", std::chrono::milliseconds(3000)));
+
+        QVERIFY(session.writeInput("pwd\n"));
+        QVERIFY(cap.waitForOutput("/tmp", std::chrono::milliseconds(3000)));
+
+        session.stop();
+    }
+
+    void foregroundCancelKillsForkedChildrenWithoutKillingBash() {
+        forge::terminal::PtySession session;
+        SessionCapture cap;
+
+        forge::terminal::TerminalConfig cfg;
+        cfg.shellPath = "/bin/bash";
+
+        std::string err;
+        QVERIFY(session.start(
+            cfg,
+            [&](std::string_view bytes) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.output.append(bytes);
+                }
+                cap.cv.notify_all();
+            },
+            [&](const forge::terminal::PtyExitInfo& info) {
+                {
+                    std::scoped_lock lock(cap.mutex);
+                    cap.exited = true;
+                    cap.exitInfo = info;
+                }
+                cap.cv.notify_all();
+            },
+            err));
+
+        const pid_t shellPid = session.childPid();
+        std::mutex fgMutex;
+        std::condition_variable fgCv;
+        bool fgDone = false;
+        forge::terminal::ForegroundJobResult fgRes{};
+
+        QVERIFY(session.runForegroundCommand(
+            "sh -c 'sleep 30 & p1=$!; sleep 30 & p2=$!; printf \"%s:%s,%s\\n\" PIDS \"$p1\" \"$p2\"; sleep 30'",
+            std::chrono::milliseconds(20'000),
+            [&](const forge::terminal::ForegroundJobResult& res) {
+                {
+                    std::scoped_lock lock(fgMutex);
+                    fgDone = true;
+                    fgRes = res;
+                }
+                fgCv.notify_all();
+            }));
+
+        QVERIFY(cap.waitForOutput("PIDS:", std::chrono::milliseconds(3000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::string capturedCopy;
+        {
+            std::scoped_lock lock(cap.mutex);
+            capturedCopy = cap.output;
+        }
+        const auto pids = parsePids(capturedCopy);
+        QCOMPARE(pids.size(), static_cast<std::size_t>(2));
+
+        QVERIFY(session.cancelForegroundCommand());
+        {
+            std::unique_lock lock(fgMutex);
+            QVERIFY(fgCv.wait_for(lock, std::chrono::milliseconds(3000), [&]() { return fgDone; }));
+        }
+        QVERIFY(fgRes.cancelled);
+        QVERIFY(session.isRunning());
+        QCOMPARE(session.childPid(), shellPid);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        for (const pid_t childPid : pids) {
+            QCOMPARE(::kill(childPid, 0), -1);
+            QCOMPARE(errno, ESRCH);
+        }
+
+        QVERIFY(session.writeInput("echo STILL_ALIVE\n"));
+        QVERIFY(cap.waitForOutput("STILL_ALIVE", std::chrono::milliseconds(3000)));
+        session.stop();
     }
 
     void repeatedStartStopLeaksZeroFileDescriptors() {
@@ -321,7 +558,7 @@ private slots:
                     }
                     cap.cv.notify_all();
                 },
-                [&](int, int) {}, err));
+                [&](const forge::terminal::PtyExitInfo&) {}, err));
             QVERIFY(session.writeInput("echo FD_CHECK\n"));
             QVERIFY(cap.waitForOutput("FD_CHECK", std::chrono::milliseconds(3000)));
             session.stop();

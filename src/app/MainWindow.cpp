@@ -1000,32 +1000,14 @@ void MainWindow::onRunInTerminalRequested() {
         return;
     }
 
-    auto quoteShellArg = [](const std::string& arg) {
-        std::string out = "'";
-        for (char c : arg) {
-            if (c == '\'') {
-                out += "'\\''";
-            } else {
-                out += c;
-            }
-        }
-        out += "'";
-        return out;
-    };
-
-    std::string cmd = quoteShellArg(lastBuiltExecutable_.string());
-    for (const auto& arg : runOutputWidget_->parsedArguments()) {
-        cmd += ' ';
-        cmd += quoteShellArg(arg);
-    }
-
     bottomDock_->show();
     bottomTabs_->setCurrentWidget(terminalPanel_);
     if (auto* term = terminalPanel_->currentOrNewTerminal()) {
-        term->runCommand(cmd);
+        term->runSupervisedProgram(lastBuiltExecutable_, runOutputWidget_->parsedArguments(),
+                                   workspaceManager_.current().rootPath);
     }
     statusBar()->showMessage(
-        QStringLiteral("Running in terminal: %1")
+        QStringLiteral("Running supervised in terminal: %1")
             .arg(QString::fromStdString(lastBuiltExecutable_.filename().string())),
         4000);
 }

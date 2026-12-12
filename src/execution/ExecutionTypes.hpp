@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <sys/types.h>
 #include <vector>
 
 namespace forge::execution {
@@ -62,6 +63,8 @@ struct ExecutionMetadata {
     std::optional<Timestamp> finishedAt;
     std::chrono::milliseconds duration{0};
     std::uint64_t peakMemoryBytes{0};
+    pid_t rootPid{-1};
+    pid_t processGroupId{-1};
     ExitStatus exitStatus{};
 };
 
@@ -94,6 +97,7 @@ struct ExecutionRequest {
     std::string stdinData;
     bool interactiveStdin{false};
     std::filesystem::path workingDirectory;
+    std::vector<std::filesystem::path> cleanupPaths;
     forge::process::ResourceLimits limits{};
     std::size_t maxCapturedBytes{1024ULL * 1024ULL};
 };

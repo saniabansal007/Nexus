@@ -316,6 +316,16 @@ TerminalWidget::TerminalWidget(QWidget* parent) : QWidget(parent) {
         shellSelector_->setCurrentIndex(defaultIdx);
     }
 
+    timeoutSelector_ = new QComboBox(header);
+    timeoutSelector_->setToolTip(QStringLiteral("Wall-clock timeout for supervised runs"));
+    timeoutSelector_->addItem(QStringLiteral("No Timeout"), 0);
+    timeoutSelector_->addItem(QStringLiteral("2s"), 2000);
+    timeoutSelector_->addItem(QStringLiteral("5s"), 5000);
+    timeoutSelector_->addItem(QStringLiteral("15s"), 15000);
+    timeoutSelector_->addItem(QStringLiteral("30s"), 30000);
+    timeoutSelector_->addItem(QStringLiteral("60s"), 60000);
+    timeoutSelector_->setCurrentIndex(4); // Default 30s for supervised runs
+
     stopButton_ = new QPushButton(QStringLiteral("Stop"), header);
     stopButton_->setFlat(true);
     stopButton_->setStyleSheet(QStringLiteral("padding: 2px 8px; color: #e06c75;"));
@@ -326,6 +336,7 @@ TerminalWidget::TerminalWidget(QWidget* parent) : QWidget(parent) {
 
     headerLayout->addWidget(statusLabel_, 1);
     headerLayout->addWidget(shellSelector_);
+    headerLayout->addWidget(timeoutSelector_);
     headerLayout->addWidget(stopButton_);
     headerLayout->addWidget(restartButton_);
 
@@ -354,7 +365,13 @@ TerminalWidget::TerminalWidget(QWidget* parent) : QWidget(parent) {
     layout->addWidget(header);
     layout->addWidget(canvas_, 1);
 
-    connect(stopButton_, &QPushButton::clicked, this, &TerminalWidget::stopShell);
+    connect(stopButton_, &QPushButton::clicked, this, [this]() {
+        if (pty_.hasActiveForegroundJob()) {
+            pty_.cancelForegroundCommand();
+        } else {
+            stopShell();
+        }
+    });
     connect(restartButton_, &QPushButton::clicked, this,
             [this]() { startShell(workingDir_, selectedShell()); });
 }
@@ -371,14 +388,6 @@ TerminalWidget::~TerminalWidget() {
 void TerminalWidget::startShell(const std::filesystem::path& workingDirectory,
                                 const std::string& shellPath) {
     workingDir_ = workingDirectory;
-    pty_.stop();
-
-    scrollback_.clear();
-    scrollOffset_ = 0;
-    vterm_screen_reset(screen_, 1);
-    cursorRow_ = 0;
-    cursorCol_ = 0;
-    canvas_->update();
 
     auto cfg = forge::terminal::TerminalConfig::withDefaultShell();
     if (!shellPath.empty()) {
@@ -389,6 +398,67 @@ void TerminalWidget::startShell(const std::filesystem::path& workingDirectory,
     cfg.workingDirectory = workingDir_;
     cfg.columns = static_cast<std::uint16_t>(cols_);
     cfg.rows = static_cast<std::uint16_t>(rows_);
+    cfg.timeout = std::chrono::milliseconds(0);
+
+    startSession(cfg, QStringLiteral("Running (%1)").arg(QString::fromStdString(cfg.shellPath)));
+}
+
+void TerminalWidget::runSupervisedProgram(const std::filesystem::path& executable,
+                                          const std::vector<std::string>& args,
+                                          const std::filesystem::path& workingDirectory) {
+    if (!workingDirectory.empty()) {
+        workingDir_ = workingDirectory;
+    }
+    if (!pty_.isRunning()) {
+        startShell(workingDir_, selectedShell());
+    }
+    if (!pty_.isRunning()) {
+        return;
+    }
+
+    auto quoteShellArg = [](const std::string& arg) {
+        std::string out = "'";
+        for (char c : arg) {
+            if (c == '\'') {
+                out += "'\\''";
+            } else {
+                out += c;
+            }
+        }
+        out += "'";
+        return out;
+    };
+
+    std::string cmd = quoteShellArg(executable.string());
+    for (const auto& arg : args) {
+        cmd += ' ';
+        cmd += quoteShellArg(arg);
+    }
+
+    const auto timeout = selectedTimeout();
+    statusLabel_->setText(
+        QStringLiteral("Running command (%1)")
+            .arg(QString::fromStdString(executable.filename().string())));
+
+    pty_.runForegroundCommand(
+        cmd, timeout, [this](const forge::terminal::ForegroundJobResult& res) {
+            QMetaObject::invokeMethod(
+                this, [this, res]() { handleForegroundFinished(res); }, Qt::QueuedConnection);
+        });
+    focusTerminal();
+}
+
+void TerminalWidget::startSession(const forge::terminal::TerminalConfig& cfg,
+                                  const QString& runningLabel) {
+    pty_.stop();
+
+    scrollback_.clear();
+    scrollOffset_ = 0;
+    vterm_screen_reset(screen_, 1);
+    cursorRow_ = 0;
+    cursorCol_ = 0;
+    canvas_->update();
+    sessionStartedAt_ = std::chrono::steady_clock::now();
 
     std::string error;
     const bool ok = pty_.start(
@@ -398,16 +468,14 @@ void TerminalWidget::startShell(const std::filesystem::path& workingDirectory,
             QMetaObject::invokeMethod(
                 this, [this, copy]() { handlePtyOutput(copy); }, Qt::QueuedConnection);
         },
-        [this](int exitCode, int termSignal) {
+        [this](const forge::terminal::PtyExitInfo& info) {
             QMetaObject::invokeMethod(
-                this, [this, exitCode, termSignal]() { handlePtyExit(exitCode, termSignal); },
-                Qt::QueuedConnection);
+                this, [this, info]() { handlePtyExit(info); }, Qt::QueuedConnection);
         },
         error);
 
     if (ok) {
-        statusLabel_->setText(
-            QStringLiteral("Running (%1)").arg(QString::fromStdString(cfg.shellPath)));
+        statusLabel_->setText(runningLabel);
         stopButton_->setEnabled(true);
         canvas_->setFocus();
     } else {
@@ -420,7 +488,7 @@ void TerminalWidget::startShell(const std::filesystem::path& workingDirectory,
 void TerminalWidget::stopShell() {
     pty_.stop();
     stopButton_->setEnabled(false);
-    statusLabel_->setText(QStringLiteral("Shell stopped"));
+    statusLabel_->setText(QStringLiteral("Stopped / Cancelled"));
 }
 
 void TerminalWidget::runCommand(const std::string& commandLine) {
@@ -451,6 +519,13 @@ std::string TerminalWidget::selectedShell() const {
     return shellSelector_ != nullptr ? shellSelector_->currentText().toStdString() : std::string{};
 }
 
+std::chrono::milliseconds TerminalWidget::selectedTimeout() const {
+    if (timeoutSelector_ == nullptr) {
+        return std::chrono::milliseconds(0);
+    }
+    return std::chrono::milliseconds(timeoutSelector_->currentData().toInt());
+}
+
 void TerminalWidget::handlePtyOutput(const QByteArray& bytes) {
     if (vterm_ == nullptr || bytes.isEmpty()) {
         return;
@@ -460,16 +535,35 @@ void TerminalWidget::handlePtyOutput(const QByteArray& bytes) {
     canvas_->update();
 }
 
-void TerminalWidget::handlePtyExit(int exitCode, int termSignal) {
+void TerminalWidget::handlePtyExit(const forge::terminal::PtyExitInfo& info) {
     stopButton_->setEnabled(false);
-    if (termSignal != 0) {
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - sessionStartedAt_)
+                               .count();
+    if (info.timedOut) {
+        statusLabel_->setText(QStringLiteral("Timed out (%1 ms)").arg(elapsedMs));
+    } else if (info.cancelled) {
+        statusLabel_->setText(QStringLiteral("Cancelled (%1 ms)").arg(elapsedMs));
+    } else if (info.termSignal != 0) {
         statusLabel_->setText(
-            QStringLiteral("Shell terminated by signal %1").arg(termSignal));
+            QStringLiteral("Terminated by signal %1 (%2 ms)").arg(info.termSignal).arg(elapsedMs));
     } else {
-        statusLabel_->setText(QStringLiteral("Shell exited (code %1)").arg(exitCode));
+        statusLabel_->setText(
+            QStringLiteral("Exited (code %1, %2 ms)").arg(info.exitCode).arg(elapsedMs));
     }
     canvas_->update();
-    emit shellExited(exitCode, termSignal);
+    emit shellExited(info);
+}
+
+void TerminalWidget::handleForegroundFinished(const forge::terminal::ForegroundJobResult& res) {
+    const QString shellName = QString::fromStdString(selectedShell());
+    if (res.timedOut) {
+        statusLabel_->setText(QStringLiteral("Command timed out — Shell ready (%1)").arg(shellName));
+    } else if (res.cancelled) {
+        statusLabel_->setText(QStringLiteral("Command cancelled — Shell ready (%1)").arg(shellName));
+    } else {
+        statusLabel_->setText(QStringLiteral("Running (%1)").arg(shellName));
+    }
 }
 
 void TerminalWidget::handleResizeGrid(int cols, int rows) {

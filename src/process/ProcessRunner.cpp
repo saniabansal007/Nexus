@@ -74,20 +74,52 @@ bool readPipeChunk(int fd, std::string& accumulator, std::size_t maxBytes, bool&
     }
 }
 
-void terminateProcessGroup(pid_t pid) noexcept {
+bool processGroupHasLiveMembers(pid_t pgid) noexcept {
+    if (pgid <= 0) {
+        return false;
+    }
+    return ::kill(-pgid, 0) == 0 || errno == EPERM;
+}
+
+void terminateProcessGroup(pid_t pid, int& outWaitStatus, bool& outReapedDirectChild) noexcept {
     if (pid <= 0) {
         return;
     }
+
+    // Check if direct child already exited before sending SIGTERM.
+    if (!outReapedDirectChild) {
+        const pid_t already = ::waitpid(pid, &outWaitStatus, WNOHANG);
+        if (already == pid) {
+            outReapedDirectChild = true;
+        }
+    }
+
+    // Always signal the entire process group (-pid), even if the direct child exited,
+    // so grandchildren cannot survive as orphans.
     ::kill(-pid, SIGTERM);
-    int status = 0;
     for (int i = 0; i < 20; ++i) {
-        const pid_t w = ::waitpid(pid, &status, WNOHANG);
-        if (w == pid || (w < 0 && errno == ECHILD)) {
+        if (!outReapedDirectChild) {
+            const pid_t w = ::waitpid(pid, &outWaitStatus, WNOHANG);
+            if (w == pid || (w < 0 && errno == ECHILD)) {
+                outReapedDirectChild = true;
+            }
+        }
+        if (outReapedDirectChild && !processGroupHasLiveMembers(pid)) {
             return;
         }
         ::usleep(10'000);
     }
+
     ::kill(-pid, SIGKILL);
+    if (!outReapedDirectChild) {
+        pid_t w = -1;
+        do {
+            w = ::waitpid(pid, &outWaitStatus, 0);
+        } while (w < 0 && errno == EINTR);
+        if (w == pid || (w < 0 && errno == ECHILD)) {
+            outReapedDirectChild = true;
+        }
+    }
 }
 
 } // namespace
@@ -239,6 +271,9 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         ::_exit(127);
     }
 
+    // Parent: ensure child is placed in its own process group (race-free with child setpgid).
+    ::setpgid(pid, pid);
+
     closeFd(inPipe[0]);
     closeFd(outPipe[1]);
     closeFd(errPipe[1]);
@@ -260,6 +295,8 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
     }
 
     result.launched = true;
+    result.rootPid = pid;
+    result.processGroupId = pid;
     setNonBlocking(outPipe[0]);
     setNonBlocking(errPipe[0]);
 
@@ -276,18 +313,33 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
     const auto deadline = std::chrono::steady_clock::now() + request.timeout;
     bool outEof = false;
     bool errEof = false;
+    int waitStatus = 0;
+    bool reapedDirectChild = false;
 
     while (!outEof || !errEof) {
+        if (!reapedDirectChild) {
+            const pid_t w = ::waitpid(pid, &waitStatus, WNOHANG);
+            if (w == pid) {
+                reapedDirectChild = true;
+            }
+        }
+
         if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
-            result.cancelled = true;
-            terminateProcessGroup(pid);
-            break;
+            // If the direct child already exited cleanly and pipes are drained, avoid
+            // misreporting a completed process as cancelled.
+            if (reapedDirectChild && !processGroupHasLiveMembers(pid)) {
+                // Let the loop drain any remaining buffered pipe output and finish.
+            } else {
+                result.cancelled = true;
+                terminateProcessGroup(pid, waitStatus, reapedDirectChild);
+                break;
+            }
         }
 
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             result.timedOut = true;
-            terminateProcessGroup(pid);
+            terminateProcessGroup(pid, waitStatus, reapedDirectChild);
             break;
         }
 
@@ -366,18 +418,27 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
     closeFd(outPipe[0]);
     closeFd(errPipe[0]);
 
-    int status = 0;
-    pid_t waited = -1;
-    do {
-        waited = ::waitpid(pid, &status, 0);
-    } while (waited < 0 && errno == EINTR);
+    if (!reapedDirectChild) {
+        pid_t waited = -1;
+        do {
+            waited = ::waitpid(pid, &waitStatus, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited == pid) {
+            reapedDirectChild = true;
+        }
+    }
 
-    if (waited == pid) {
-        if (WIFEXITED(status)) {
+    // Ensure no orphaned descendants remain in the process group after the direct child exits.
+    if (processGroupHasLiveMembers(pid)) {
+        terminateProcessGroup(pid, waitStatus, reapedDirectChild);
+    }
+
+    if (reapedDirectChild) {
+        if (WIFEXITED(waitStatus)) {
             result.exitedNormally = true;
-            result.exitCode = WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            result.termSignal = WTERMSIG(status);
+            result.exitCode = WEXITSTATUS(waitStatus);
+        } else if (WIFSIGNALED(waitStatus)) {
+            result.termSignal = WTERMSIG(waitStatus);
         }
     }
 
