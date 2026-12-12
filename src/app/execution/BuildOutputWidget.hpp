@@ -10,10 +10,12 @@ class QComboBox;
 class QLabel;
 class QPlainTextEdit;
 class QPushButton;
+class QTreeWidget;
+class QTreeWidgetItem;
 
 namespace forge::app::execution {
 
-/// Bottom-panel Build Output view showing compiler options, live output, and structured results.
+/// Bottom-panel Build Output view showing compiler options, live output, and structured diagnostics.
 class BuildOutputWidget final : public QWidget {
     Q_OBJECT
 
@@ -30,11 +32,18 @@ public:
     void appendOutput(const QString& text);
     void showBuildResult(const forge::execution::BuildResult& result);
 
+    [[nodiscard]] int diagnosticCount() const;
+    [[nodiscard]] QString outputText() const;
+    [[nodiscard]] QString statusText() const;
+
 signals:
     void buildRequested();
     void cancelRequested();
+    void diagnosticActivated(const QString& filePath, int line, int column);
 
 private:
+    void populateDiagnostics(const std::vector<forge::execution::CompilerDiagnostic>& diagnostics);
+
     QComboBox* toolchainCombo_{nullptr};
     QComboBox* stdCombo_{nullptr};
     QCheckBox* debugCheck_{nullptr};
@@ -42,6 +51,7 @@ private:
     QPushButton* cancelButton_{nullptr};
     QLabel* statusLabel_{nullptr};
     QPlainTextEdit* outputView_{nullptr};
+    QTreeWidget* diagnosticsTree_{nullptr};
 };
 
 } // namespace forge::app::execution

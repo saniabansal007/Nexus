@@ -206,6 +206,10 @@ void MainWindow::setupMenusAndToolbar() {
     runInPanelAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+R")));
     connect(runInPanelAction, &QAction::triggered, this,
             &MainWindow::onRunBuiltExecutableRequested);
+    stopAction_ = runMenu->addAction(QStringLiteral("&Stop"));
+    stopAction_->setShortcut(QKeySequence(QStringLiteral("Shift+F5")));
+    stopAction_->setEnabled(false);
+    connect(stopAction_, &QAction::triggered, this, &MainWindow::onStopAnyActiveJobRequested);
     auto* debugAction = runMenu->addAction(QStringLiteral("Start Debugger (Not Yet Implemented)"));
     debugAction->setEnabled(false);
 
@@ -225,6 +229,7 @@ void MainWindow::setupMenusAndToolbar() {
     toolbar->addSeparator();
     toolbar->addAction(buildAction_);
     toolbar->addAction(executeAction_);
+    toolbar->addAction(stopAction_);
     toolbar->addAction(debugAction);
     toolbar->addSeparator();
     toolbar->addAction(collabAction);
@@ -417,9 +422,11 @@ void MainWindow::setupBottomPanelDock() {
 
 void MainWindow::setupStatusBar() {
     statusWorkspaceLabel_ = new QLabel(this);
+    statusJobLabel_ = new QLabel(QStringLiteral("Build/Run: Idle"), this);
     statusCursorLabel_ = new QLabel(QStringLiteral("Ln 1, Col 1"), this);
 
     statusBar()->addPermanentWidget(statusWorkspaceLabel_, 1);
+    statusBar()->addPermanentWidget(statusJobLabel_);
     statusBar()->addPermanentWidget(statusCursorLabel_);
     statusBar()->showMessage(QStringLiteral("Ready"));
 }
@@ -944,6 +951,8 @@ void MainWindow::onBuildCurrentFileRequested() {
     buildOutputWidget_->setBuildActive(true);
     bottomTabs_->setCurrentWidget(buildOutputWidget_);
     buildAction_->setEnabled(false);
+    stopAction_->setEnabled(true);
+    statusJobLabel_->setText(QStringLiteral("Building..."));
 
     forge::execution::BuildCallbacks callbacks;
     callbacks.onCompilerOutput = [this](forge::execution::JobId, std::string_view chunk) {
@@ -958,15 +967,25 @@ void MainWindow::onBuildCurrentFileRequested() {
             [this, result]() {
                 activeBuildJobId_ = 0;
                 buildAction_->setEnabled(true);
+                stopAction_->setEnabled(activeExecutionJobId_ != 0);
                 buildOutputWidget_->showBuildResult(result);
                 if (result.metadata.finalState == forge::execution::JobState::Completed) {
                     lastBuiltExecutable_ = result.outputBinary;
                     refreshExplorer();
+                    statusJobLabel_->setText(
+                        QStringLiteral("Build: OK (%1 ms)")
+                            .arg(result.metadata.duration.count()));
                     statusBar()->showMessage(
                         QStringLiteral("Build succeeded: %1")
                             .arg(QString::fromStdString(result.outputBinary.string())),
                         4000);
                 } else {
+                    statusJobLabel_->setText(
+                        QStringLiteral("Build: %1 (exit %2, %3 ms)")
+                            .arg(QString::fromStdString(
+                                forge::execution::stateName(result.metadata.finalState)))
+                            .arg(result.metadata.exitStatus.exitCode)
+                            .arg(result.metadata.duration.count()));
                     statusBar()->showMessage(
                         QStringLiteral("Build failed (%1 diagnostic(s))")
                             .arg(result.diagnostics.size()),
@@ -981,7 +1000,9 @@ void MainWindow::onBuildCurrentFileRequested() {
     if (!buildService_->startBuild(req, std::move(callbacks), err)) {
         activeBuildJobId_ = 0;
         buildAction_->setEnabled(true);
+        stopAction_->setEnabled(activeExecutionJobId_ != 0);
         buildOutputWidget_->setBuildActive(false);
+        statusJobLabel_->setText(QStringLiteral("Build: Error"));
         buildOutputWidget_->appendOutput(QString::fromStdString(err + "\n"));
         statusBar()->showMessage(QString::fromStdString(err), 4000);
     }
@@ -1032,6 +1053,8 @@ void MainWindow::onRunBuiltExecutableRequested() {
     runOutputWidget_->setRunActive(true);
     bottomTabs_->setCurrentWidget(runOutputWidget_);
     executeAction_->setEnabled(false);
+    stopAction_->setEnabled(true);
+    statusJobLabel_->setText(QStringLiteral("Running..."));
 
     forge::execution::ExecutionCallbacks callbacks;
     callbacks.onStdout = [this](forge::execution::JobId, std::string_view chunk) {
@@ -1052,7 +1075,14 @@ void MainWindow::onRunBuiltExecutableRequested() {
             [this, result]() {
                 activeExecutionJobId_ = 0;
                 executeAction_->setEnabled(true);
+                stopAction_->setEnabled(activeBuildJobId_ != 0);
                 runOutputWidget_->showExecutionResult(result);
+                statusJobLabel_->setText(
+                    QStringLiteral("Run: %1 (exit %2, %3 ms)")
+                        .arg(QString::fromStdString(
+                            forge::execution::stateName(result.metadata.finalState)))
+                        .arg(result.metadata.exitStatus.exitCode)
+                        .arg(result.metadata.duration.count()));
                 statusBar()->showMessage(
                     QStringLiteral("Program exited with code %1")
                         .arg(result.metadata.exitStatus.exitCode),
@@ -1066,7 +1096,9 @@ void MainWindow::onRunBuiltExecutableRequested() {
     if (!executionService_->startExecution(req, std::move(callbacks), err)) {
         activeExecutionJobId_ = 0;
         executeAction_->setEnabled(true);
+        stopAction_->setEnabled(activeBuildJobId_ != 0);
         runOutputWidget_->setRunActive(false);
+        statusJobLabel_->setText(QStringLiteral("Run: Error"));
         runOutputWidget_->appendStderr(QString::fromStdString(err + "\n"));
         statusBar()->showMessage(QString::fromStdString(err), 4000);
     }
@@ -1076,6 +1108,39 @@ void MainWindow::onStopExecutionRequested() {
     if (activeExecutionJobId_ != 0) {
         executionService_->cancelExecution(activeExecutionJobId_);
     }
+}
+
+void MainWindow::onStopAnyActiveJobRequested() {
+    if (activeBuildJobId_ != 0) {
+        onCancelBuildRequested();
+    }
+    if (activeExecutionJobId_ != 0) {
+        onStopExecutionRequested();
+    }
+}
+
+editor::IEditorView* MainWindow::currentEditor() const {
+    return editorAt(editorTabs_->currentIndex());
+}
+
+execution::BuildOutputWidget* MainWindow::buildOutputPanel() const noexcept {
+    return buildOutputWidget_;
+}
+
+execution::RunOutputWidget* MainWindow::runOutputPanel() const noexcept {
+    return runOutputWidget_;
+}
+
+bool MainWindow::isBuildActive() const noexcept {
+    return activeBuildJobId_ != 0;
+}
+
+bool MainWindow::isExecutionActive() const noexcept {
+    return activeExecutionJobId_ != 0;
+}
+
+const std::filesystem::path& MainWindow::lastBuiltExecutable() const noexcept {
+    return lastBuiltExecutable_;
 }
 
 } // namespace forge::app

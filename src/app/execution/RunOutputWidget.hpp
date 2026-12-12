@@ -30,6 +30,10 @@ public:
     void appendStderr(const QString& text);
     void showExecutionResult(const forge::execution::ExecutionResult& result);
 
+    [[nodiscard]] QString outputText() const;
+    [[nodiscard]] QString statusText() const;
+    void submitStdinText(const QString& line);
+
 signals:
     void runRequested();
     void stopRequested();

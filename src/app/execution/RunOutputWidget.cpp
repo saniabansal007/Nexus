@@ -149,4 +149,20 @@ void RunOutputWidget::showExecutionResult(const forge::execution::ExecutionResul
             .arg(result.metadata.duration.count()));
 }
 
+QString RunOutputWidget::outputText() const {
+    return outputView_->toPlainText();
+}
+
+QString RunOutputWidget::statusText() const {
+    return statusLabel_->text();
+}
+
+void RunOutputWidget::submitStdinText(const QString& line) {
+    if (!runActive_) {
+        return;
+    }
+    stdinInput_->setText(line);
+    onSendStdin();
+}
+
 } // namespace forge::app::execution

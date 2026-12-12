@@ -130,3 +130,46 @@ target_compile_features(forge_supervision_tests PRIVATE cxx_std_20)
 forge_enable_warnings(forge_supervision_tests)
 
 add_test(NAME forge_supervision_test COMMAND forge_supervision_tests)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm)
+
+qt_add_executable(forge_ui_workflow_tests
+    ui_workflow_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/MainWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/MainWindow.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/editor/FindReplaceBar.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/editor/FindReplaceBar.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/editor/IEditorView.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/editor/QScintillaEditor.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/editor/QScintillaEditor.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/execution/BuildOutputWidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/execution/BuildOutputWidget.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/execution/RunOutputWidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/execution/RunOutputWidget.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/terminal/TerminalPanel.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/terminal/TerminalPanel.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/terminal/TerminalWidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/terminal/TerminalWidget.hpp
+)
+
+target_include_directories(forge_ui_workflow_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/app
+)
+
+target_link_libraries(forge_ui_workflow_tests PRIVATE
+    Qt6::Test
+    Qt6::Widgets
+    QScintilla2::Qt6
+    PkgConfig::VTERM
+    forge_workspace
+    forge_process
+    forge_execution
+    forge_terminal
+)
+
+target_compile_features(forge_ui_workflow_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_ui_workflow_tests)
+
+add_test(NAME forge_ui_workflow_test COMMAND forge_ui_workflow_tests)

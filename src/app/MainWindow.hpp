@@ -48,6 +48,21 @@ public:
     bool saveCurrentFile();
     bool saveAllFiles();
 
+    [[nodiscard]] editor::IEditorView* currentEditor() const;
+    [[nodiscard]] execution::BuildOutputWidget* buildOutputPanel() const noexcept;
+    [[nodiscard]] execution::RunOutputWidget* runOutputPanel() const noexcept;
+    [[nodiscard]] bool isBuildActive() const noexcept;
+    [[nodiscard]] bool isExecutionActive() const noexcept;
+    [[nodiscard]] const std::filesystem::path& lastBuiltExecutable() const noexcept;
+
+public slots:
+    void onBuildCurrentFileRequested();
+    void onCancelBuildRequested();
+    void onRunInTerminalRequested();
+    void onRunBuiltExecutableRequested();
+    void onStopExecutionRequested();
+    void onStopAnyActiveJobRequested();
+
 protected:
     void closeEvent(QCloseEvent* event) override;
 
@@ -64,11 +79,6 @@ private slots:
     void onNextEditorTab();
     void onPreviousEditorTab();
     void onCloseCurrentEditorTab();
-    void onBuildCurrentFileRequested();
-    void onCancelBuildRequested();
-    void onRunInTerminalRequested();
-    void onRunBuiltExecutableRequested();
-    void onStopExecutionRequested();
 
 private:
     void setupMenusAndToolbar();
@@ -102,6 +112,7 @@ private:
     QAction* saveAllAction_{nullptr};
     QAction* buildAction_{nullptr};
     QAction* executeAction_{nullptr};
+    QAction* stopAction_{nullptr};
 
     QDockWidget* explorerDock_{nullptr};
     QLabel* workspaceHeaderLabel_{nullptr};
@@ -118,6 +129,7 @@ private:
     execution::RunOutputWidget* runOutputWidget_{nullptr};
 
     QLabel* statusWorkspaceLabel_{nullptr};
+    QLabel* statusJobLabel_{nullptr};
     QLabel* statusCursorLabel_{nullptr};
 };
 
