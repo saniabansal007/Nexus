@@ -206,3 +206,22 @@ forge_enable_warnings(forge_execd_worker_tests)
 add_dependencies(forge_execd_worker_tests forge-execd)
 
 add_test(NAME forge_execd_worker_test COMMAND forge_execd_worker_tests)
+
+qt_add_executable(forge_worker_security_tests
+    worker_security_suite_test.cpp
+)
+
+target_compile_definitions(forge_worker_security_tests PRIVATE
+    FORGE_EXECD_PATH="$<TARGET_FILE:forge-execd>"
+)
+
+target_link_libraries(forge_worker_security_tests PRIVATE
+    Qt6::Test
+    forge_execution
+)
+
+target_compile_features(forge_worker_security_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_worker_security_tests)
+add_dependencies(forge_worker_security_tests forge-execd)
+
+add_test(NAME forge_worker_security_test COMMAND forge_worker_security_tests)
