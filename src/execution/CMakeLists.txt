@@ -1,3 +1,5 @@
+find_package(nlohmann_json REQUIRED)
+
 add_library(forge_execution STATIC
     CompilerConfig.cpp
     CompilerConfig.hpp
@@ -13,6 +15,8 @@ add_library(forge_execution STATIC
     LocalExecutionService.hpp
     RequestValidator.cpp
     RequestValidator.hpp
+    WorkerExecutionService.cpp
+    WorkerExecutionService.hpp
 )
 
 target_include_directories(forge_execution PUBLIC
@@ -22,6 +26,7 @@ target_include_directories(forge_execution PUBLIC
 target_link_libraries(forge_execution PUBLIC
     forge_process
     forge_workspace
+    nlohmann_json::nlohmann_json
 )
 
 target_compile_features(forge_execution PUBLIC cxx_std_20)

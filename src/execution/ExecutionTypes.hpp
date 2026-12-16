@@ -98,6 +98,7 @@ struct ExecutionRequest {
     std::string stdinData;
     bool interactiveStdin{false};
     bool enableSandbox{true};
+    bool requireCgroups{false};
     std::filesystem::path workingDirectory;
     std::vector<std::filesystem::path> cleanupPaths;
     forge::process::ResourceLimits limits{};

@@ -2,6 +2,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(SECCOMP REQUIRED IMPORTED_TARGET libseccomp)
 
 add_library(forge_process STATIC
+    CgroupScope.cpp
+    CgroupScope.hpp
     ProcessRunner.cpp
     ProcessRunner.hpp
     ProcessTypes.cpp

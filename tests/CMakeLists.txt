@@ -187,3 +187,22 @@ target_compile_features(forge_sandbox_tests PRIVATE cxx_std_20)
 forge_enable_warnings(forge_sandbox_tests)
 
 add_test(NAME forge_sandbox_test COMMAND forge_sandbox_tests)
+
+qt_add_executable(forge_execd_worker_tests
+    execd_worker_test.cpp
+)
+
+target_compile_definitions(forge_execd_worker_tests PRIVATE
+    FORGE_EXECD_PATH="$<TARGET_FILE:forge-execd>"
+)
+
+target_link_libraries(forge_execd_worker_tests PRIVATE
+    Qt6::Test
+    forge_execution
+)
+
+target_compile_features(forge_execd_worker_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_execd_worker_tests)
+add_dependencies(forge_execd_worker_tests forge-execd)
+
+add_test(NAME forge_execd_worker_test COMMAND forge_execd_worker_tests)

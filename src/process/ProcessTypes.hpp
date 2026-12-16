@@ -19,7 +19,7 @@ struct ResourceLimits {
     std::size_t maxTotalOutputBytes{4ULL * 1024ULL * 1024ULL};
 };
 
-/// Linux sandbox configuration enforced via bubblewrap, rlimits, and seccomp-bpf.
+/// Linux sandbox configuration enforced via bubblewrap, rlimits, cgroups, and seccomp-bpf.
 struct SandboxPolicy {
     bool enabled{false};
     std::filesystem::path workspaceRoot;
@@ -29,6 +29,8 @@ struct SandboxPolicy {
     bool allowNetwork{false};
     bool enableSeccomp{true};
     bool applyResourceLimits{true};
+    bool requireCgroups{false};
+    std::uint64_t cpuQuotaPercent{100};
 };
 
 [[nodiscard]] std::string moduleVersion() noexcept;

@@ -4,8 +4,8 @@
 #include "editor/QScintillaEditor.hpp"
 #include "execution/BuildOutputWidget.hpp"
 #include "execution/GccClangBuildService.hpp"
-#include "execution/LocalExecutionService.hpp"
 #include "execution/RunOutputWidget.hpp"
+#include "execution/WorkerExecutionService.hpp"
 #include "terminal/TerminalPanel.hpp"
 #include "terminal/TerminalWidget.hpp"
 
@@ -62,7 +62,7 @@ QWidget* makeReservedPanelNotice(const QString& title, const QString& descriptio
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
       buildService_(std::make_unique<forge::execution::GccClangBuildService>()),
-      executionService_(std::make_unique<forge::execution::LocalExecutionService>()) {
+      executionService_(std::make_unique<forge::execution::WorkerExecutionService>()) {
     resize(1280, 820);
     setDockNestingEnabled(true);
 

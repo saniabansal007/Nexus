@@ -1,3 +1,4 @@
+#include "process/CgroupScope.hpp"
 #include "process/ProcessRunner.hpp"
 #include "process/SeccompFilter.hpp"
 
@@ -150,6 +151,13 @@ void applyChildRlimits(const ResourceLimits& limits) noexcept {
 }
 
 std::string findBwrapExecutable() {
+    if (const char* overridePath = std::getenv("FORGE_BWRAP_PATH");
+        overridePath != nullptr && overridePath[0] != '\0') {
+        if (::access(overridePath, X_OK) == 0) {
+            return overridePath;
+        }
+        return {};
+    }
     if (::access("/usr/bin/bwrap", X_OK) == 0) {
         return "/usr/bin/bwrap";
     }
@@ -451,6 +459,26 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
     result.launched = true;
     result.rootPid = pid;
     result.processGroupId = pid;
+
+    CgroupScope cgroupScope;
+    if (request.sandbox.enabled) {
+        std::string cgroupErr;
+        if (!cgroupScope.createAndAttach(1, pid, request.limits.maxMemoryBytes,
+                                         request.limits.maxProcesses,
+                                         request.sandbox.cpuQuotaPercent,
+                                         request.sandbox.requireCgroups, cgroupErr)) {
+            int dummyStatus = 0;
+            bool dummyReaped = false;
+            terminateProcessGroup(pid, dummyStatus, dummyReaped);
+            closeFd(inPipe[1]);
+            closeFd(outPipe[0]);
+            closeFd(errPipe[0]);
+            result.launched = false;
+            result.launchError = cgroupErr;
+            return result;
+        }
+    }
+
     setNonBlocking(outPipe[0]);
     setNonBlocking(errPipe[0]);
 

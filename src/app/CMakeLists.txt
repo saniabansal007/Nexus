@@ -38,3 +38,4 @@ target_link_libraries(forge_app PRIVATE
 
 target_compile_features(forge_app PRIVATE cxx_std_20)
 forge_enable_warnings(forge_app)
+add_dependencies(forge_app forge-execd)
