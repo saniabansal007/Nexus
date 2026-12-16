@@ -173,3 +173,17 @@ target_compile_features(forge_ui_workflow_tests PRIVATE cxx_std_20)
 forge_enable_warnings(forge_ui_workflow_tests)
 
 add_test(NAME forge_ui_workflow_test COMMAND forge_ui_workflow_tests)
+
+qt_add_executable(forge_sandbox_tests
+    sandbox_test.cpp
+)
+
+target_link_libraries(forge_sandbox_tests PRIVATE
+    Qt6::Test
+    forge_execution
+)
+
+target_compile_features(forge_sandbox_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_sandbox_tests)
+
+add_test(NAME forge_sandbox_test COMMAND forge_sandbox_tests)

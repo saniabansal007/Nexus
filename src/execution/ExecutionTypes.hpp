@@ -76,6 +76,7 @@ struct BuildRequest {
     std::filesystem::path outputBinary;
     std::string cppStandard{"c++20"};
     bool debugSymbols{true};
+    bool enableSandbox{true};
     std::vector<std::string> extraFlags;
     std::filesystem::path compilerOverride;
     std::chrono::milliseconds timeout{30'000};
@@ -96,6 +97,7 @@ struct ExecutionRequest {
     std::vector<std::string> arguments;
     std::string stdinData;
     bool interactiveStdin{false};
+    bool enableSandbox{true};
     std::filesystem::path workingDirectory;
     std::vector<std::filesystem::path> cleanupPaths;
     forge::process::ResourceLimits limits{};
@@ -108,6 +110,7 @@ struct ExecutionResult {
     std::string stderrText;
     bool stdoutTruncated{false};
     bool stderrTruncated{false};
+    bool outputFlooded{false};
 };
 
 [[nodiscard]] bool isTerminalState(JobState state) noexcept;

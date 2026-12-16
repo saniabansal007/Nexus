@@ -1,5 +1,7 @@
 #pragma once
 
+#include "process/ProcessTypes.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -8,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <sys/types.h>
 #include <vector>
 
 namespace forge::process {
@@ -46,6 +49,8 @@ struct ProcessRunRequest {
     std::string stdinData;
     std::chrono::milliseconds timeout{30'000};
     std::size_t maxCapturedBytes{kDefaultMaxCapturedBytes};
+    ResourceLimits limits{};
+    SandboxPolicy sandbox{};
 };
 
 struct ProcessRunResult {
@@ -55,6 +60,7 @@ struct ProcessRunResult {
     int termSignal{0};
     bool timedOut{false};
     bool cancelled{false};
+    bool outputFlooded{false};
     bool stdoutTruncated{false};
     bool stderrTruncated{false};
     pid_t rootPid{-1};
@@ -66,8 +72,7 @@ struct ProcessRunResult {
 };
 
 /// Executes a child process directly via fork + execvp (never a shell),
-/// feeding stdin (batch or interactive), streaming stdout/stderr, bounding
-/// captured memory, and enforcing timeout and cancellation.
+/// optionally inside a bubblewrap + seccomp + rlimit sandbox.
 class ProcessRunner {
 public:
     using StreamCallback = std::function<void(std::string_view)>;

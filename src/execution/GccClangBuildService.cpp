@@ -172,6 +172,45 @@ void GccClangBuildService::runBuildJob(BuildRequest request, BuildCallbacks call
         .timeout = request.timeout,
     };
 
+    if (request.enableSandbox) {
+        std::error_code relEc;
+        std::vector<std::string> sandboxArgv;
+        sandboxArgv.push_back(compilerPath->string());
+        sandboxArgv.push_back("-std=" + request.cppStandard);
+        if (request.debugSymbols) {
+            sandboxArgv.push_back("-g");
+        }
+        for (const auto& flag : request.extraFlags) {
+            sandboxArgv.push_back(flag);
+        }
+        for (const auto& src : request.sourceFiles) {
+            const auto resolvedSrc = ws.resolveInsideWorkspace(src);
+            const auto relSrc =
+                std::filesystem::relative(resolvedSrc.path, ws.current().rootPath, relEc);
+            sandboxArgv.push_back(relEc ? src.string() : relSrc.string());
+        }
+        const auto relOut =
+            std::filesystem::relative(resolvedOut.path, ws.current().rootPath, relEc);
+        sandboxArgv.push_back("-o");
+        sandboxArgv.push_back(relEc ? request.outputBinary.string() : relOut.string());
+        procReq.argv = std::move(sandboxArgv);
+
+        procReq.limits.timeout = request.timeout;
+        procReq.limits.maxMemoryBytes = 1536ULL * 1024ULL * 1024ULL;
+        procReq.limits.maxCpuSeconds = 30;
+        procReq.limits.maxFileSizeBytes = 64ULL * 1024ULL * 1024ULL;
+        procReq.limits.maxOpenFiles = 256;
+        procReq.limits.maxProcesses = 64;
+
+        procReq.sandbox.enabled = true;
+        procReq.sandbox.workspaceRoot = ws.current().rootPath;
+        procReq.sandbox.workspaceReadOnly = true;
+        procReq.sandbox.writableSubdir = resolvedOut.path.parent_path();
+        procReq.sandbox.allowNetwork = false;
+        procReq.sandbox.enableSeccomp = true;
+        procReq.sandbox.applyResourceLimits = true;
+    }
+
     const auto streamCb = [&](std::string_view chunk) {
         if (callbacks.onCompilerOutput) {
             callbacks.onCompilerOutput(request.jobId, chunk);

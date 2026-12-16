@@ -259,6 +259,7 @@ private slots:
         req.jobId = 300;
         req.workspaceRoot = root;
         req.executablePath = bin;
+        req.enableSandbox = false;
         req.limits.timeout = std::chrono::milliseconds(10'000);
 
         std::string err;
@@ -301,8 +302,10 @@ private slots:
         QCOMPARE(waiter.result->metadata.finalState, forge::execution::JobState::Cancelled);
 
         // Give kernel a brief moment to finalize process cleanup, then verify zero orphans.
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
         for (const pid_t childPid : childPids) {
+            for (int attempt = 0; attempt < 30 && ::kill(childPid, 0) == 0; ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
             QCOMPARE(::kill(childPid, 0), -1);
             QCOMPARE(errno, ESRCH);
         }

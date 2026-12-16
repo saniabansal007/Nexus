@@ -125,8 +125,7 @@ ValidationResult RequestValidator::validateExecutionRequest(const ExecutionReque
     if (request.executablePath.empty()) {
         return {.ok = false, .error = "ExecutionRequest executablePath cannot be empty."};
     }
-    if (request.limits.timeout.count() <= 0 || request.limits.maxMemoryBytes == 0 ||
-        request.limits.maxProcesses == 0) {
+    if (request.limits.timeout.count() <= 0 || request.limits.maxMemoryBytes == 0) {
         return {.ok = false, .error = "ExecutionRequest resource limits must be positive."};
     }
 

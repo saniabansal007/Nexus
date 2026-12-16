@@ -1,4 +1,5 @@
 #include "process/ProcessRunner.hpp"
+#include "process/SeccompFilter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +8,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -47,12 +50,15 @@ void appendBounded(std::string& accumulator, std::string_view chunk, std::size_t
 }
 
 bool readPipeChunk(int fd, std::string& accumulator, std::size_t maxBytes, bool& truncatedFlag,
-                   bool& eofReached, const ProcessRunner::StreamCallback& cb) {
+                   std::size_t& totalOutputBytes, bool& eofReached,
+                   const ProcessRunner::StreamCallback& cb) {
     std::array<char, 4096> buf{};
     for (;;) {
         const ssize_t n = ::read(fd, buf.data(), buf.size());
         if (n > 0) {
-            const std::string_view view(buf.data(), static_cast<std::size_t>(n));
+            const std::size_t count = static_cast<std::size_t>(n);
+            totalOutputBytes += count;
+            const std::string_view view(buf.data(), count);
             appendBounded(accumulator, view, maxBytes, truncatedFlag);
             if (cb) {
                 cb(view);
@@ -86,7 +92,6 @@ void terminateProcessGroup(pid_t pid, int& outWaitStatus, bool& outReapedDirectC
         return;
     }
 
-    // Check if direct child already exited before sending SIGTERM.
     if (!outReapedDirectChild) {
         const pid_t already = ::waitpid(pid, &outWaitStatus, WNOHANG);
         if (already == pid) {
@@ -94,8 +99,6 @@ void terminateProcessGroup(pid_t pid, int& outWaitStatus, bool& outReapedDirectC
         }
     }
 
-    // Always signal the entire process group (-pid), even if the direct child exited,
-    // so grandchildren cannot survive as orphans.
     ::kill(-pid, SIGTERM);
     for (int i = 0; i < 20; ++i) {
         if (!outReapedDirectChild) {
@@ -120,6 +123,128 @@ void terminateProcessGroup(pid_t pid, int& outWaitStatus, bool& outReapedDirectC
             outReapedDirectChild = true;
         }
     }
+}
+
+void applyChildRlimits(const ResourceLimits& limits) noexcept {
+    auto setLim = [](int resource, rlim_t value) noexcept {
+        const rlimit lim{.rlim_cur = value, .rlim_max = value};
+        ::setrlimit(resource, &lim);
+    };
+
+    setLim(RLIMIT_CORE, 0);
+    if (limits.maxCpuSeconds > 0) {
+        setLim(RLIMIT_CPU, static_cast<rlim_t>(limits.maxCpuSeconds));
+    }
+    if (limits.maxFileSizeBytes > 0) {
+        setLim(RLIMIT_FSIZE, static_cast<rlim_t>(limits.maxFileSizeBytes));
+    }
+    if (limits.maxOpenFiles > 0) {
+        setLim(RLIMIT_NOFILE, static_cast<rlim_t>(limits.maxOpenFiles));
+    }
+    if (limits.maxMemoryBytes > 0) {
+        setLim(RLIMIT_AS, static_cast<rlim_t>(limits.maxMemoryBytes));
+    }
+    if (limits.maxProcesses > 0) {
+        setLim(RLIMIT_NPROC, static_cast<rlim_t>(limits.maxProcesses));
+    }
+}
+
+std::string findBwrapExecutable() {
+    if (::access("/usr/bin/bwrap", X_OK) == 0) {
+        return "/usr/bin/bwrap";
+    }
+    if (::access("/bin/bwrap", X_OK) == 0) {
+        return "/bin/bwrap";
+    }
+    return {};
+}
+
+std::vector<std::string> buildBwrapArgv(const ProcessRunRequest& request, int seccompFd) {
+    std::vector<std::string> args;
+    args.push_back("bwrap");
+    args.push_back("--unshare-all");
+    if (request.sandbox.allowNetwork) {
+        args.push_back("--share-net");
+    }
+    args.push_back("--die-with-parent");
+    args.push_back("--new-session");
+    args.push_back("--clearenv");
+    args.push_back("--setenv");
+    args.push_back("PATH");
+    args.push_back("/usr/bin:/bin");
+    args.push_back("--setenv");
+    args.push_back("LANG");
+    args.push_back("C.UTF-8");
+    args.push_back("--setenv");
+    args.push_back("TERM");
+    args.push_back("dumb");
+
+    args.push_back("--ro-bind");
+    args.push_back("/usr");
+    args.push_back("/usr");
+    args.push_back("--ro-bind-try");
+    args.push_back("/lib");
+    args.push_back("/lib");
+    args.push_back("--ro-bind-try");
+    args.push_back("/lib64");
+    args.push_back("/lib64");
+    args.push_back("--ro-bind-try");
+    args.push_back("/bin");
+    args.push_back("/bin");
+    args.push_back("--ro-bind-try");
+    args.push_back("/etc/alternatives");
+    args.push_back("/etc/alternatives");
+    args.push_back("--ro-bind-try");
+    args.push_back("/etc/ld.so.cache");
+    args.push_back("/etc/ld.so.cache");
+    args.push_back("--proc");
+    args.push_back("/proc");
+    args.push_back("--dev");
+    args.push_back("/dev");
+    args.push_back("--tmpfs");
+    args.push_back("/tmp");
+
+    args.push_back("--dir");
+    args.push_back("/workspace");
+    if (!request.sandbox.workspaceRoot.empty()) {
+        args.push_back(request.sandbox.workspaceReadOnly ? "--ro-bind" : "--bind");
+        args.push_back(request.sandbox.workspaceRoot.string());
+        args.push_back("/workspace");
+    }
+
+    if (!request.sandbox.writableSubdir.empty() && !request.sandbox.workspaceRoot.empty()) {
+        std::error_code ec;
+        const auto rel = std::filesystem::relative(
+            request.sandbox.writableSubdir, request.sandbox.workspaceRoot, ec);
+        if (!ec && !rel.empty() && rel.string().rfind("..", 0) != 0) {
+            const std::string sandboxDest =
+                (rel == ".") ? "/workspace" : (std::filesystem::path("/workspace") / rel).string();
+            args.push_back("--dir");
+            args.push_back(sandboxDest);
+            args.push_back("--bind");
+            args.push_back(request.sandbox.writableSubdir.string());
+            args.push_back(sandboxDest);
+        }
+    }
+
+    std::string chdirTarget = "/workspace";
+    if (!request.sandbox.workingSubdir.empty() && request.sandbox.workingSubdir != ".") {
+        chdirTarget = (std::filesystem::path("/workspace") / request.sandbox.workingSubdir).string();
+    }
+    args.push_back("--chdir");
+    args.push_back(chdirTarget);
+
+    if (seccompFd >= 0) {
+        args.push_back("--seccomp");
+        args.push_back(std::to_string(seccompFd));
+    }
+
+    args.push_back("--");
+    args.push_back(request.executable);
+    for (std::size_t i = 1; i < request.argv.size(); ++i) {
+        args.push_back(request.argv[i]);
+    }
+    return args;
 }
 
 } // namespace
@@ -197,6 +322,28 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         return result;
     }
 
+    std::string targetExecutable = request.executable;
+    std::vector<std::string> targetArgv = request.argv;
+    int seccompFd = -1;
+
+    if (request.sandbox.enabled) {
+        const std::string bwrapPath = findBwrapExecutable();
+        if (bwrapPath.empty()) {
+            result.launchError = "Sandbox enabled, but bubblewrap (bwrap) was not found.";
+            return result;
+        }
+        if (request.sandbox.enableSeccomp) {
+            std::string seccompErr;
+            seccompFd = createSeccompBpfFd(seccompErr);
+            if (seccompFd < 0) {
+                result.launchError = "Failed to initialize seccomp filter: " + seccompErr;
+                return result;
+            }
+        }
+        targetExecutable = bwrapPath;
+        targetArgv = buildBwrapArgv(request, seccompFd);
+    }
+
     int inPipe[2] = {-1, -1};
     int outPipe[2] = {-1, -1};
     int errPipe[2] = {-1, -1};
@@ -211,6 +358,7 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         closeFd(errPipe[1]);
         closeFd(execErrPipe[0]);
         closeFd(execErrPipe[1]);
+        closeFd(seccompFd);
     };
 
     if (::pipe2(inPipe, O_CLOEXEC) != 0 || ::pipe2(outPipe, O_CLOEXEC) != 0 ||
@@ -229,6 +377,7 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
 
     if (pid == 0) {
         ::setpgid(0, 0);
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
 
         closeFd(inPipe[1]);
         closeFd(outPipe[0]);
@@ -246,7 +395,7 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         closeFd(outPipe[1]);
         closeFd(errPipe[1]);
 
-        if (!request.workingDirectory.empty()) {
+        if (!request.sandbox.enabled && !request.workingDirectory.empty()) {
             if (::chdir(request.workingDirectory.c_str()) != 0) {
                 const int err = errno;
                 const ssize_t ignored = ::write(execErrPipe[1], &err, sizeof(err));
@@ -255,15 +404,21 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
             }
         }
 
-        std::vector<std::string> mutableArgs = request.argv;
+        if (request.sandbox.enabled) {
+            ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        }
+        if (request.sandbox.applyResourceLimits) {
+            applyChildRlimits(request.limits);
+        }
+
         std::vector<char*> cArgs;
-        cArgs.reserve(mutableArgs.size() + 1);
-        for (auto& arg : mutableArgs) {
+        cArgs.reserve(targetArgv.size() + 1);
+        for (auto& arg : targetArgv) {
             cArgs.push_back(arg.data());
         }
         cArgs.push_back(nullptr);
 
-        ::execvp(request.executable.c_str(), cArgs.data());
+        ::execvp(targetExecutable.c_str(), cArgs.data());
 
         const int err = errno;
         const ssize_t ignored = ::write(execErrPipe[1], &err, sizeof(err));
@@ -271,9 +426,8 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         ::_exit(127);
     }
 
-    // Parent: ensure child is placed in its own process group (race-free with child setpgid).
     ::setpgid(pid, pid);
-
+    closeFd(seccompFd);
     closeFd(inPipe[0]);
     closeFd(outPipe[1]);
     closeFd(errPipe[1]);
@@ -315,6 +469,7 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
     bool errEof = false;
     int waitStatus = 0;
     bool reapedDirectChild = false;
+    std::size_t totalOutputBytes = 0;
 
     while (!outEof || !errEof) {
         if (!reapedDirectChild) {
@@ -325,11 +480,7 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         }
 
         if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
-            // If the direct child already exited cleanly and pipes are drained, avoid
-            // misreporting a completed process as cancelled.
-            if (reapedDirectChild && !processGroupHasLiveMembers(pid)) {
-                // Let the loop drain any remaining buffered pipe output and finish.
-            } else {
+            if (!(reapedDirectChild && !processGroupHasLiveMembers(pid))) {
                 result.cancelled = true;
                 terminateProcessGroup(pid, waitStatus, reapedDirectChild);
                 break;
@@ -385,12 +536,20 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         }
         if (!outEof && (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             readPipeChunk(outPipe[0], result.stdoutText, request.maxCapturedBytes,
-                          result.stdoutTruncated, outEof, onStdout);
+                          result.stdoutTruncated, totalOutputBytes, outEof, onStdout);
         }
         if (!errEof && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             readPipeChunk(errPipe[0], result.stderrText, request.maxCapturedBytes,
-                          result.stderrTruncated, errEof, onStderr);
+                          result.stderrTruncated, totalOutputBytes, errEof, onStderr);
         }
+
+        if (request.limits.maxTotalOutputBytes > 0 &&
+            totalOutputBytes > request.limits.maxTotalOutputBytes) {
+            result.outputFlooded = true;
+            terminateProcessGroup(pid, waitStatus, reapedDirectChild);
+            break;
+        }
+
         if (wantStdinWrite && (fds[2].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
             if ((fds[2].revents & (POLLERR | POLLHUP)) != 0) {
                 closeFd(inPipe[1]);
@@ -428,7 +587,6 @@ ProcessRunResult ProcessRunner::run(const ProcessRunRequest& request,
         }
     }
 
-    // Ensure no orphaned descendants remain in the process group after the direct child exits.
     if (processGroupHasLiveMembers(pid)) {
         terminateProcessGroup(pid, waitStatus, reapedDirectChild);
     }

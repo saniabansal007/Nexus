@@ -179,21 +179,44 @@ void LocalExecutionService::runJob(ExecutionRequest request, ExecutionCallbacks 
         cwd = resolvedCwd.path;
     }
 
+    std::filesystem::path exeForProcess = resolvedExe.path;
+    std::filesystem::path relCwd = ".";
+    if (request.enableSandbox) {
+        std::error_code relEc;
+        const auto relExe =
+            std::filesystem::relative(resolvedExe.path, ws.current().rootPath, relEc);
+        exeForProcess = std::filesystem::path("/workspace") / (relEc ? resolvedExe.path.filename() : relExe);
+        relCwd = std::filesystem::relative(cwd, ws.current().rootPath, relEc);
+        if (relEc) {
+            relCwd = ".";
+        }
+    }
+
     std::vector<std::string> argv;
     argv.reserve(1 + request.arguments.size());
-    argv.push_back(resolvedExe.path.string());
+    argv.push_back(exeForProcess.string());
     for (const auto& arg : request.arguments) {
         argv.push_back(arg);
     }
 
     forge::process::ProcessRunRequest procReq{
-        .executable = resolvedExe.path.string(),
+        .executable = exeForProcess.string(),
         .argv = std::move(argv),
         .workingDirectory = cwd,
         .stdinData = std::move(request.stdinData),
         .timeout = request.limits.timeout,
         .maxCapturedBytes = request.maxCapturedBytes,
+        .limits = request.limits,
     };
+    if (request.enableSandbox) {
+        procReq.sandbox.enabled = true;
+        procReq.sandbox.workspaceRoot = ws.current().rootPath;
+        procReq.sandbox.workspaceReadOnly = true;
+        procReq.sandbox.workingSubdir = relCwd;
+        procReq.sandbox.allowNetwork = false;
+        procReq.sandbox.enableSeccomp = true;
+        procReq.sandbox.applyResourceLimits = true;
+    }
 
     const auto procRes = forge::process::ProcessRunner::run(
         procReq, &job->cancelRequested,
@@ -214,6 +237,7 @@ void LocalExecutionService::runJob(ExecutionRequest request, ExecutionCallbacks 
     execRes.stderrText = std::move(procRes.stderrText);
     execRes.stdoutTruncated = procRes.stdoutTruncated;
     execRes.stderrTruncated = procRes.stderrTruncated;
+    execRes.outputFlooded = procRes.outputFlooded;
     execRes.metadata.rootPid = procRes.rootPid;
     execRes.metadata.processGroupId = procRes.processGroupId;
     execRes.metadata.exitStatus = ExitStatus{
@@ -231,6 +255,11 @@ void LocalExecutionService::runJob(ExecutionRequest request, ExecutionCallbacks 
     }
     if (procRes.cancelled) {
         finishWith(JobState::Cancelled, std::move(execRes));
+        return;
+    }
+    if (procRes.outputFlooded) {
+        execRes.stderrText.append("\n[FORGE] Execution terminated: output flood limit exceeded.\n");
+        finishWith(JobState::Failed, std::move(execRes));
         return;
     }
     if (procRes.timedOut) {

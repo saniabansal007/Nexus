@@ -39,7 +39,7 @@ private slots:
         const forge::process::ResourceLimits limits{};
         QVERIFY(limits.timeout.count() > 0);
         QVERIFY(limits.maxMemoryBytes > 0);
-        QVERIFY(limits.maxProcesses > 0);
+        QVERIFY(limits.maxTotalOutputBytes > 0);
 
         const forge::terminal::TerminalConfig terminal{};
         QCOMPARE(terminal.columns, static_cast<std::uint16_t>(80));
