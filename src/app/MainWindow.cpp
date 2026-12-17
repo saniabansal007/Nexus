@@ -8,6 +8,7 @@
 #include "execution/GccClangBuildService.hpp"
 #include "execution/RunOutputWidget.hpp"
 #include "execution/WorkerExecutionService.hpp"
+#include "git/GitPanelWidget.hpp"
 #include "terminal/TerminalPanel.hpp"
 #include "terminal/TerminalWidget.hpp"
 
@@ -65,7 +66,8 @@ MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
       buildService_(std::make_unique<forge::execution::GccClangBuildService>()),
       executionService_(std::make_unique<forge::execution::WorkerExecutionService>()),
-      debuggerAdapter_(std::make_unique<forge::debugger::GdbMiAdapter>()) {
+      debuggerAdapter_(std::make_unique<forge::debugger::GdbMiAdapter>()),
+      gitService_(std::make_unique<forge::git::GitService>()) {
     resize(1280, 820);
     setDockNestingEnabled(true);
 
@@ -107,6 +109,7 @@ bool MainWindow::openWorkspace(const forge::workspace::WorkspaceInfo& workspace)
     if (terminalPanel_ != nullptr) {
         terminalPanel_->setWorkingDirectory(workspaceManager_.current().rootPath);
     }
+    refreshGitStatus();
     statusBar()->showMessage(QStringLiteral("Opened workspace: %1").arg(rootPath), 4000);
     return true;
 }
@@ -506,6 +509,123 @@ void MainWindow::setupBottomPanelDock() {
                 }
             });
 
+    gitPanelWidget_ = new git::GitPanelWidget(bottomTabs_);
+    bottomTabs_->addTab(gitPanelWidget_, QStringLiteral("Git"));
+
+    connect(gitPanelWidget_, &git::GitPanelWidget::refreshRequested, this,
+            &MainWindow::refreshGitStatus);
+    connect(gitPanelWidget_, &git::GitPanelWidget::diffRequested, this,
+            [this](const QString& filePath, bool staged, bool untracked) {
+                if (gitRepoRoot_.empty()) {
+                    return;
+                }
+                gitService_->diffFileAsync(
+                    gitRepoRoot_, filePath.toStdString(), staged, untracked,
+                    [this, filePath](const forge::git::GitOperationResult& res) {
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, filePath, res]() {
+                                if (res.ok) {
+                                    gitPanelWidget_->setDiffText(
+                                        filePath, QString::fromStdString(res.stdoutText));
+                                } else {
+                                    gitPanelWidget_->setError(
+                                        QString::fromStdString(res.friendlyError));
+                                }
+                            },
+                            Qt::QueuedConnection);
+                    });
+            });
+    connect(gitPanelWidget_, &git::GitPanelWidget::stageRequested, this,
+            [this](const QString& filePath) {
+                if (gitRepoRoot_.empty()) {
+                    return;
+                }
+                gitService_->stageFileAsync(
+                    gitRepoRoot_, filePath.toStdString(),
+                    [this](const forge::git::GitOperationResult& res) {
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, res]() {
+                                if (!res.ok) {
+                                    gitPanelWidget_->setError(
+                                        QString::fromStdString(res.friendlyError));
+                                }
+                                refreshGitStatus();
+                            },
+                            Qt::QueuedConnection);
+                    });
+            });
+    connect(gitPanelWidget_, &git::GitPanelWidget::unstageRequested, this,
+            [this](const QString& filePath) {
+                if (gitRepoRoot_.empty()) {
+                    return;
+                }
+                gitService_->unstageFileAsync(
+                    gitRepoRoot_, filePath.toStdString(),
+                    [this](const forge::git::GitOperationResult& res) {
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, res]() {
+                                if (!res.ok) {
+                                    gitPanelWidget_->setError(
+                                        QString::fromStdString(res.friendlyError));
+                                }
+                                refreshGitStatus();
+                            },
+                            Qt::QueuedConnection);
+                    });
+            });
+    connect(gitPanelWidget_, &git::GitPanelWidget::commitRequested, this,
+            [this](const QString& message) {
+                if (gitRepoRoot_.empty()) {
+                    return;
+                }
+                gitService_->commitAsync(
+                    gitRepoRoot_, message.toStdString(),
+                    [this](const forge::git::GitOperationResult& res) {
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, res]() {
+                                if (!res.ok) {
+                                    gitPanelWidget_->setError(
+                                        QString::fromStdString(res.friendlyError));
+                                } else {
+                                    gitPanelWidget_->clearError();
+                                    statusBar()->showMessage(QStringLiteral("Git commit succeeded."),
+                                                             4000);
+                                }
+                                refreshGitStatus();
+                            },
+                            Qt::QueuedConnection);
+                    });
+            });
+    connect(gitPanelWidget_, &git::GitPanelWidget::branchSwitchRequested, this,
+            [this](const QString& branchName) {
+                if (gitRepoRoot_.empty()) {
+                    return;
+                }
+                gitService_->switchBranchAsync(
+                    gitRepoRoot_, branchName.toStdString(),
+                    [this, branchName](const forge::git::GitOperationResult& res) {
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, branchName, res]() {
+                                if (!res.ok) {
+                                    gitPanelWidget_->setError(
+                                        QString::fromStdString(res.friendlyError));
+                                } else {
+                                    gitPanelWidget_->clearError();
+                                    statusBar()->showMessage(
+                                        QStringLiteral("Switched to branch %1").arg(branchName),
+                                        4000);
+                                }
+                                refreshGitStatus();
+                            },
+                            Qt::QueuedConnection);
+                    });
+            });
+
     bottomDock_->setWidget(bottomTabs_);
     addDockWidget(Qt::BottomDockWidgetArea, bottomDock_);
 
@@ -516,10 +636,12 @@ void MainWindow::setupBottomPanelDock() {
 
 void MainWindow::setupStatusBar() {
     statusWorkspaceLabel_ = new QLabel(this);
+    statusGitLabel_ = new QLabel(QStringLiteral("Git: -"), this);
     statusJobLabel_ = new QLabel(QStringLiteral("Build/Run: Idle"), this);
     statusCursorLabel_ = new QLabel(QStringLiteral("Ln 1, Col 1"), this);
 
     statusBar()->addPermanentWidget(statusWorkspaceLabel_, 1);
+    statusBar()->addPermanentWidget(statusGitLabel_);
     statusBar()->addPermanentWidget(statusJobLabel_);
     statusBar()->addPermanentWidget(statusCursorLabel_);
     statusBar()->showMessage(QStringLiteral("Ready"));
@@ -911,6 +1033,7 @@ bool MainWindow::saveEditorTab(int index) {
 
     editor->setModified(false);
     updateTabTitle(index);
+    refreshGitStatus();
     statusBar()->showMessage(QStringLiteral("Saved %1").arg(QFileInfo(filePath).fileName()), 3000);
     return true;
 }
@@ -1684,6 +1807,40 @@ execution::RunOutputWidget* MainWindow::runOutputPanel() const noexcept {
 
 debugger::DebuggerWidget* MainWindow::debuggerPanel() const noexcept {
     return debuggerWidget_;
+}
+
+git::GitPanelWidget* MainWindow::gitPanel() const noexcept {
+    return gitPanelWidget_;
+}
+
+void MainWindow::refreshGitStatus() {
+    if (!workspaceManager_.isOpen() || !gitService_ || !gitPanelWidget_) {
+        gitRepoRoot_.clear();
+        if (statusGitLabel_) {
+            statusGitLabel_->setText(QStringLiteral("Git: -"));
+        }
+        return;
+    }
+
+    const auto root = workspaceManager_.current().rootPath;
+    gitService_->refreshStatusAsync(root, [this](const forge::git::GitRepoStatus& status) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, status]() {
+                if (status.isRepository) {
+                    gitRepoRoot_ = std::filesystem::path(status.repoRoot);
+                    const QString branchText = status.branch.empty()
+                                                   ? QStringLiteral("(initial)")
+                                                   : QString::fromStdString(status.branch);
+                    statusGitLabel_->setText(QStringLiteral("Git: %1").arg(branchText));
+                } else {
+                    gitRepoRoot_.clear();
+                    statusGitLabel_->setText(QStringLiteral("Git: none"));
+                }
+                gitPanelWidget_->setRepoStatus(status);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 bool MainWindow::isBuildActive() const noexcept {

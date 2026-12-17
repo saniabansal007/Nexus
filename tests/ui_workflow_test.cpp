@@ -3,7 +3,9 @@
 #include "app/editor/IEditorView.hpp"
 #include "app/execution/BuildOutputWidget.hpp"
 #include "app/execution/RunOutputWidget.hpp"
+#include "app/git/GitPanelWidget.hpp"
 
+#include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
@@ -245,6 +247,75 @@ private slots:
 
         window.onStopDebugRequested();
         QVERIFY(QTest::qWaitFor([&]() { return !window.isDebuggingActive(); }, 5'000));
+    }
+
+    void gitEditDiffStageCommitWorkflow() {
+        if (QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty()) {
+            QSKIP("git executable not installed in PATH");
+        }
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const auto runGit = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(tempDir.path());
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10'000) && p.exitCode() == 0;
+        };
+
+        QVERIFY(runGit({"init", "-b", "main"}));
+        QVERIFY(runGit({"config", "user.name", "FORGE UI"}));
+        QVERIFY(runGit({"config", "user.email", "ui@forge.local"}));
+
+        const std::filesystem::path root(tempDir.path().toStdString());
+        const auto fileCpp = root / "sample.cpp";
+        {
+            std::ofstream out(fileCpp);
+            out << "int value() { return 1; }\n";
+        }
+        QVERIFY(runGit({"add", "sample.cpp"}));
+        QVERIFY(runGit({"commit", "-m", "initial ui commit"}));
+
+        forge::app::MainWindow window;
+        QVERIFY(window.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(root)));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.gitPanel()->branchText().contains(QStringLiteral("main")) &&
+                   window.gitPanel()->commitCount() == 1;
+        }, 5'000));
+
+        // Edit sample.cpp in editor and save it -> Git panel updates with M indicator.
+        const QString qFile = QString::fromStdString(fileCpp.string());
+        QVERIFY(window.openFileInEditor(qFile));
+        window.currentEditor()->setText(QStringLiteral("int value() { return 42; }\n"));
+        QVERIFY(window.saveCurrentFile());
+
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.gitPanel()->changeCount() == 1 &&
+                   window.gitPanel()->fileStatusSummary(QStringLiteral("sample.cpp")) ==
+                       QStringLiteral(" M");
+        }, 5'000));
+
+        // View diff for sample.cpp.
+        window.gitPanel()->requestDiffFile(QStringLiteral("sample.cpp"), false, false);
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.gitPanel()->diffText().contains(QStringLiteral("+int value() { return 42; }"));
+        }, 5'000));
+
+        // Stage sample.cpp -> staged indicator M .
+        emit window.gitPanel()->stageRequested(QStringLiteral("sample.cpp"));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.gitPanel()->fileStatusSummary(QStringLiteral("sample.cpp")) ==
+                   QStringLiteral("M ");
+        }, 5'000));
+
+        // Commit with a message -> clean working tree & new commit in History.
+        window.gitPanel()->submitCommit(QStringLiteral("return 42 from value"));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.gitPanel()->changeCount() == 0 &&
+                   window.gitPanel()->commitCount() == 2 &&
+                   window.gitPanel()->latestCommitSubject() ==
+                       QStringLiteral("return 42 from value");
+        }, 5'000));
     }
 };
 

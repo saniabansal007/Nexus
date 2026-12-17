@@ -26,6 +26,7 @@ add_subdirectory(src/execution)
 add_subdirectory(src/execd)
 add_subdirectory(src/terminal)
 add_subdirectory(src/debugger)
+add_subdirectory(src/git)
 add_subdirectory(src/collab)
 add_subdirectory(src/app)
 

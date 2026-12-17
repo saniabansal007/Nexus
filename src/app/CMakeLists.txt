@@ -19,6 +19,8 @@ qt_add_executable(forge_app
     execution/BuildOutputWidget.hpp
     execution/RunOutputWidget.cpp
     execution/RunOutputWidget.hpp
+    git/GitPanelWidget.cpp
+    git/GitPanelWidget.hpp
     terminal/TerminalPanel.cpp
     terminal/TerminalPanel.hpp
     terminal/TerminalWidget.cpp
@@ -35,6 +37,7 @@ target_link_libraries(forge_app PRIVATE
     forge_execution
     forge_terminal
     forge_debugger
+    forge_git
     forge_collab
 )
 

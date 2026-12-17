@@ -3,6 +3,7 @@
 #include "debugger/IDebuggerAdapter.hpp"
 #include "execution/IBuildService.hpp"
 #include "execution/IExecutionService.hpp"
+#include "git/GitService.hpp"
 #include "workspace/WorkspaceManager.hpp"
 
 #include <QMainWindow>
@@ -37,6 +38,10 @@ namespace forge::app::debugger {
 class DebuggerWidget;
 } // namespace forge::app::debugger
 
+namespace forge::app::git {
+class GitPanelWidget;
+} // namespace forge::app::git
+
 namespace forge::app {
 
 /// Main IDE desktop shell containing explorer, central editor, bottom panels, and status bar.
@@ -58,6 +63,8 @@ public:
     [[nodiscard]] execution::BuildOutputWidget* buildOutputPanel() const noexcept;
     [[nodiscard]] execution::RunOutputWidget* runOutputPanel() const noexcept;
     [[nodiscard]] debugger::DebuggerWidget* debuggerPanel() const noexcept;
+    [[nodiscard]] git::GitPanelWidget* gitPanel() const noexcept;
+    void refreshGitStatus();
     [[nodiscard]] bool isBuildActive() const noexcept;
     [[nodiscard]] bool isExecutionActive() const noexcept;
     [[nodiscard]] bool isDebuggingActive() const noexcept;
@@ -126,6 +133,8 @@ private:
     std::unique_ptr<forge::execution::IBuildService> buildService_;
     std::unique_ptr<forge::execution::IExecutionService> executionService_;
     std::unique_ptr<forge::debugger::IDebuggerAdapter> debuggerAdapter_;
+    std::unique_ptr<forge::git::GitService> gitService_;
+    std::filesystem::path gitRepoRoot_;
     forge::execution::JobId nextBuildJobId_{1};
     forge::execution::JobId activeBuildJobId_{0};
     forge::execution::JobId activeExecutionJobId_{0};
@@ -162,8 +171,10 @@ private:
     execution::BuildOutputWidget* buildOutputWidget_{nullptr};
     execution::RunOutputWidget* runOutputWidget_{nullptr};
     debugger::DebuggerWidget* debuggerWidget_{nullptr};
+    git::GitPanelWidget* gitPanelWidget_{nullptr};
 
     QLabel* statusWorkspaceLabel_{nullptr};
+    QLabel* statusGitLabel_{nullptr};
     QLabel* statusJobLabel_{nullptr};
     QLabel* statusCursorLabel_{nullptr};
 };

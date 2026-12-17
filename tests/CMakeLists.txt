@@ -149,6 +149,8 @@ qt_add_executable(forge_ui_workflow_tests
     ${CMAKE_SOURCE_DIR}/src/app/execution/BuildOutputWidget.hpp
     ${CMAKE_SOURCE_DIR}/src/app/execution/RunOutputWidget.cpp
     ${CMAKE_SOURCE_DIR}/src/app/execution/RunOutputWidget.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/git/GitPanelWidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/git/GitPanelWidget.hpp
     ${CMAKE_SOURCE_DIR}/src/app/terminal/TerminalPanel.cpp
     ${CMAKE_SOURCE_DIR}/src/app/terminal/TerminalPanel.hpp
     ${CMAKE_SOURCE_DIR}/src/app/terminal/TerminalWidget.cpp
@@ -170,6 +172,7 @@ target_link_libraries(forge_ui_workflow_tests PRIVATE
     forge_execution
     forge_terminal
     forge_debugger
+    forge_git
 )
 
 target_compile_features(forge_ui_workflow_tests PRIVATE cxx_std_20)
@@ -246,6 +249,7 @@ target_compile_definitions(forge_debugger_tests PRIVATE
 target_link_libraries(forge_debugger_tests PRIVATE
     Qt6::Test
     forge_debugger
+    forge_git
 )
 
 target_compile_features(forge_debugger_tests PRIVATE cxx_std_20)
@@ -253,3 +257,17 @@ forge_enable_warnings(forge_debugger_tests)
 add_dependencies(forge_debugger_tests forge_mock_gdb)
 
 add_test(NAME forge_debugger_test COMMAND forge_debugger_tests)
+
+qt_add_executable(forge_git_tests
+    git_test.cpp
+)
+
+target_link_libraries(forge_git_tests PRIVATE
+    Qt6::Test
+    forge_git
+)
+
+target_compile_features(forge_git_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_git_tests)
+
+add_test(NAME forge_git_test COMMAND forge_git_tests)
