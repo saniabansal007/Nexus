@@ -271,3 +271,17 @@ target_compile_features(forge_git_tests PRIVATE cxx_std_20)
 forge_enable_warnings(forge_git_tests)
 
 add_test(NAME forge_git_test COMMAND forge_git_tests)
+
+qt_add_executable(forge_collab_tests
+    collab_test.cpp
+)
+
+target_link_libraries(forge_collab_tests PRIVATE
+    Qt6::Test
+    forge_collab
+)
+
+target_compile_features(forge_collab_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_collab_tests)
+
+add_test(NAME forge_collab_test COMMAND forge_collab_tests)

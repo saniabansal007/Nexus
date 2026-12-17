@@ -1,6 +1,11 @@
 #pragma once
 
+#include <chrono>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace forge::collab {
 
@@ -10,6 +15,57 @@ enum class ParticipantRole {
     Editor,
     Executor,
     Host
+};
+
+[[nodiscard]] const char* toString(ParticipantRole role) noexcept;
+[[nodiscard]] std::optional<ParticipantRole> parseRole(std::string_view text) noexcept;
+
+/// Server-enforced workspace actions.
+enum class CollabAction {
+    ReadWorkspace,
+    EditDocument,
+    ManageFiles,
+    InviteUser,
+    ManageRoles,
+    ExecuteCode
+};
+
+[[nodiscard]] const char* toString(CollabAction action) noexcept;
+[[nodiscard]] std::optional<CollabAction> parseAction(std::string_view text) noexcept;
+[[nodiscard]] bool isAllowed(ParticipantRole role, CollabAction action) noexcept;
+
+struct InvitationToken {
+    std::string token;
+    std::string workspaceId;
+    ParticipantRole role{ParticipantRole::Viewer};
+    std::chrono::system_clock::time_point expiresAt{};
+    bool revoked{false};
+    bool singleUse{false};
+    bool used{false};
+};
+
+struct CollabUser {
+    std::string userId;
+    std::string displayName;
+    ParticipantRole role{ParticipantRole::Viewer};
+    bool connected{true};
+};
+
+struct CollabWorkspace {
+    std::string workspaceId;
+    std::string name;
+    std::string ownerUserId;
+    std::unordered_map<std::string, CollabUser> members;
+    std::unordered_map<std::string, InvitationToken> invitations;
+};
+
+struct CollabLogEntry {
+    std::string timestampIso;
+    std::string level;
+    std::string event;
+    std::string workspaceId;
+    std::string userId;
+    std::string detail;
 };
 
 [[nodiscard]] std::string moduleVersion() noexcept;

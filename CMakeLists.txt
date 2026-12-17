@@ -17,7 +17,7 @@ option(FORGE_BUILD_LABS "Build Linux/POSIX systems lab experiments" ON)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Widgets WebSockets)
 qt_standard_project_setup()
 
 add_subdirectory(src/workspace)
