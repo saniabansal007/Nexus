@@ -1,6 +1,11 @@
 add_library(forge_debugger STATIC
     DebuggerTypes.cpp
     DebuggerTypes.hpp
+    GdbMiAdapter.cpp
+    GdbMiAdapter.hpp
+    GdbMiParser.cpp
+    GdbMiParser.hpp
+    IDebuggerAdapter.hpp
 )
 
 target_include_directories(forge_debugger PUBLIC

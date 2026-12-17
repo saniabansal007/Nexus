@@ -1,7 +1,13 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace forge::debugger {
 
@@ -10,6 +16,87 @@ struct BreakpointSpec {
     std::string filePath;
     std::uint32_t line{1};
     bool enabled{true};
+};
+
+/// High-level lifecycle states of an asynchronous debugger session.
+enum class DebuggerState {
+    Idle,
+    Starting,
+    LoadingSymbols,
+    Ready,
+    Running,
+    Paused,
+    Stopping,
+    Error
+};
+
+[[nodiscard]] const char* toString(DebuggerState state) noexcept;
+
+/// Configuration for launching a GDB/MI debug session.
+struct DebugSessionConfig {
+    std::string gdbPath{"gdb"};
+    std::string executablePath;
+    std::string workingDirectory;
+    std::vector<std::string> programArgs;
+    std::vector<BreakpointSpec> initialBreakpoints;
+    std::chrono::milliseconds stopTimeout{3000};
+};
+
+/// Structured debugger error reported asynchronously or synchronously.
+struct DebuggerError {
+    std::string message;
+    std::string miCode;
+};
+
+/// Recursive value representation for GDB/MI results (c-string, tuple, list).
+struct MiValue {
+    enum class Kind {
+        String,
+        Tuple,
+        List
+    };
+
+    Kind kind{Kind::String};
+    std::string stringValue;
+    std::vector<std::pair<std::string, MiValue>> tupleFields;
+    std::vector<MiValue> listItems;
+
+    [[nodiscard]] const MiValue* findField(std::string_view key) const noexcept;
+    [[nodiscard]] std::optional<std::string> getStringField(std::string_view key) const;
+};
+
+/// Kind of a parsed GDB/MI output line.
+enum class MiRecordKind {
+    Result,        // ^
+    ExecAsync,     // *
+    StatusAsync,   // +
+    NotifyAsync,   // =
+    ConsoleStream, // ~
+    TargetStream,  // @
+    LogStream,     // &
+    Prompt         // (gdb)
+};
+
+/// Parsed representation of a single GDB/MI output record.
+struct MiRecord {
+    std::optional<std::uint64_t> token;
+    MiRecordKind kind{MiRecordKind::Result};
+    std::string recordClass;
+    std::vector<std::pair<std::string, MiValue>> results;
+    std::string streamText;
+    std::string rawLine;
+
+    [[nodiscard]] const MiValue* findResult(std::string_view key) const noexcept;
+    [[nodiscard]] std::optional<std::string> getStringResult(std::string_view key) const;
+};
+
+/// Asynchronous callbacks invoked off the UI thread by IDebuggerAdapter.
+struct DebuggerCallbacks {
+    std::function<void(DebuggerState newState, DebuggerState oldState)> onStateChanged;
+    std::function<void(const MiRecord& record)> onMiRecord;
+    std::function<void(std::string_view stream, std::string_view text)> onOutput;
+    std::function<void(const DebuggerError& error)> onError;
+    std::function<void(int exitCode, int termSignal)> onSessionEnded;
 };
 
 [[nodiscard]] std::string moduleVersion() noexcept;

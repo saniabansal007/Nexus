@@ -225,3 +225,28 @@ forge_enable_warnings(forge_worker_security_tests)
 add_dependencies(forge_worker_security_tests forge-execd)
 
 add_test(NAME forge_worker_security_test COMMAND forge_worker_security_tests)
+
+add_executable(forge_mock_gdb
+    mock_gdb_mi.cpp
+)
+target_compile_features(forge_mock_gdb PRIVATE cxx_std_20)
+forge_enable_warnings(forge_mock_gdb)
+
+qt_add_executable(forge_debugger_tests
+    debugger_test.cpp
+)
+
+target_compile_definitions(forge_debugger_tests PRIVATE
+    FORGE_MOCK_GDB_PATH="$<TARGET_FILE:forge_mock_gdb>"
+)
+
+target_link_libraries(forge_debugger_tests PRIVATE
+    Qt6::Test
+    forge_debugger
+)
+
+target_compile_features(forge_debugger_tests PRIVATE cxx_std_20)
+forge_enable_warnings(forge_debugger_tests)
+add_dependencies(forge_debugger_tests forge_mock_gdb)
+
+add_test(NAME forge_debugger_test COMMAND forge_debugger_tests)

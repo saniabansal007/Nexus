@@ -38,3 +38,16 @@ FORGE is organized into focused C++20 modules so non-UI domain logic stays decou
 
 - **Dependency**: `libqscintilla2-qt6-dev` (`2.14.1+dfsg-2` on Ubuntu 26.04, built against Qt 6.10).
 - **Licensing**: The underlying Scintilla engine is permissively licensed (MIT/BSD-style), while **QScintilla2** itself is dual-licensed by Riverbank Computing under **GNU GPL v3** or a commercial license. Linking `forge_app` against the open-source QScintilla2 package requires GPL v3 compatibility for distribution unless a commercial QScintilla2 license is obtained or `IEditorView` is swapped to an alternative backend (such as a custom `QPlainTextEdit` + `QSyntaxHighlighter` or MIT/LGPL editor component).
+
+## Debugger Adapter Architecture (`src/debugger/`)
+
+- **UI / Protocol Separation**:
+  - `IDebuggerAdapter` (`src/debugger/IDebuggerAdapter.hpp`) defines a pure C++20 interface (`startSession`, `loadSymbols`, `runTarget`, `stopSession`, `sendRawCommand`, `state`, `isActive`) with asynchronous callbacks (`DebuggerCallbacks`) so Qt UI widgets never parse GDB/MI text or manage GDB pipes directly.
+  - `GdbMiAdapter` (`src/debugger/GdbMiAdapter.hpp` / `.cpp`) implements `IDebuggerAdapter` by spawning `gdb --interpreter=mi3 --quiet` via `fork`/`execvp` with `stdin`, `stdout`, `stderr`, and `wakeup` pipes (`O_CLOEXEC`, child `setpgid(0, 0)`).
+- **Asynchronous I/O Loop**:
+  - `GdbMiAdapter` reads `stdout` and `stderr` on a dedicated background `std::jthread` using non-blocking I/O and `poll()`, never blocking the caller or UI thread.
+  - Complete lines are passed to `GdbMiParser::parseLine`, which parses GDB/MI tokens, result records (`^done`, `^running`, `^error`, `^exit`), async records (`*stopped`, `*running`, `+`, `=`), stream records (`~`, `@`, `&`), and recursive tuples/lists (`MiValue`).
+- **State Machine & Cleanup**:
+  - Session states progress across `Idle`, `Starting`, `LoadingSymbols` (`-file-exec-and-symbols`), `Ready`, `Running` (`-exec-run` / `*running`), `Paused` (`*stopped`), `Stopping`, and `Error` (e.g., symbol load failure or missing GDB/executable).
+  - `stopSession()` and `~GdbMiAdapter()` send `-gdb-exit`, wake the reader thread, wait up to `stopTimeout`, and fall back to `SIGTERM`/`SIGKILL` on the child process group followed by `waitpid` reaping so no zombie processes remain.
+- **Runtime Requirement**: Live debugging requires `gdb` with `--interpreter=mi3` installed on the host. If `gdb` is missing, `GdbMiAdapter::startSession()` fails cleanly with a descriptive error.
