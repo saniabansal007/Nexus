@@ -63,7 +63,8 @@ void CollabClient::setAutoReconnect(bool enabled) {
 void CollabClient::connectAndJoin(const QUrl& serverUrl,
                                   const std::string& workspaceId,
                                   const std::string& inviteToken,
-                                  const std::string& displayName) {
+                                  const std::string& displayName,
+                                  const std::string& userIdHint) {
     manualDisconnect_ = false;
     reconnectTimer_.stop();
     reconnectAttempt_ = 0;
@@ -72,6 +73,9 @@ void CollabClient::connectAndJoin(const QUrl& serverUrl,
     workspaceId_ = workspaceId;
     inviteToken_ = inviteToken;
     displayName_ = displayName;
+    if (!userIdHint.empty()) {
+        userId_ = userIdHint;
+    }
     authenticated_ = false;
 
     if (socket_->state() != QAbstractSocket::UnconnectedState) {

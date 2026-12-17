@@ -2124,7 +2124,8 @@ void MainWindow::onHostCollabSessionRequested(bool showDialog) {
     hostedEditorToken_ = QString::fromStdString(editorInv.invitation.token);
     hostedViewerToken_ = QString::fromStdString(viewerInv.invitation.token);
 
-    joinCollabSession(collabServer_->url(), wsRes.workspaceId, hostInv.invitation.token, "Host");
+    joinCollabSession(collabServer_->url(), wsRes.workspaceId, hostInv.invitation.token,
+                      "Host", wsRes.ownerUserId);
     if (leaveCollabAction_) {
         leaveCollabAction_->setEnabled(true);
     }
@@ -2205,9 +2206,10 @@ void MainWindow::onLeaveCollabSessionRequested() {
 void MainWindow::joinCollabSession(const QUrl& serverUrl,
                                    const std::string& workspaceId,
                                    const std::string& inviteToken,
-                                   const std::string& displayName) {
+                                   const std::string& displayName,
+                                   const std::string& userIdHint) {
     if (collabClient_) {
-        collabClient_->connectAndJoin(serverUrl, workspaceId, inviteToken, displayName);
+        collabClient_->connectAndJoin(serverUrl, workspaceId, inviteToken, displayName, userIdHint);
     }
 }
 

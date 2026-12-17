@@ -28,7 +28,8 @@ public:
     void connectAndJoin(const QUrl& serverUrl,
                         const std::string& workspaceId,
                         const std::string& inviteToken,
-                        const std::string& displayName);
+                        const std::string& displayName,
+                        const std::string& userIdHint = {});
     void disconnectFromSession();
 
     void openDocument(const std::string& docId, const std::string& initialContent = {});

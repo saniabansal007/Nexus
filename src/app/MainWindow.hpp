@@ -79,7 +79,8 @@ public:
     void joinCollabSession(const QUrl& serverUrl,
                            const std::string& workspaceId,
                            const std::string& inviteToken,
-                           const std::string& displayName);
+                           const std::string& displayName,
+                           const std::string& userIdHint = {});
     void refreshGitStatus();
     [[nodiscard]] bool isBuildActive() const noexcept;
     [[nodiscard]] bool isExecutionActive() const noexcept;
