@@ -37,11 +37,17 @@ target_link_libraries(forge_collab PUBLIC
     Qt6::Core
     Qt6::WebSockets
     nlohmann_json::nlohmann_json
+    forge_execution
     forge_yrs
     pthread
     dl
     m
 )
 
+target_compile_definitions(forge_collab PRIVATE
+    FORGE_EXECD_PATH="$<TARGET_FILE:forge-execd>"
+)
+
 target_compile_features(forge_collab PUBLIC cxx_std_20)
 forge_enable_warnings(forge_collab)
+add_dependencies(forge_collab forge-execd)

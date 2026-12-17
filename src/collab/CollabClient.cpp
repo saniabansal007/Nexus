@@ -186,6 +186,26 @@ void CollabClient::sendActiveFile(const std::string& docId) {
     }.dump());
 }
 
+void CollabClient::startSharedExecution(const std::string& sourcePath, std::uint32_t timeoutMs) {
+    if (!authenticated_) {
+        return;
+    }
+    sendJson(nlohmann::json{
+        {"type", "EXEC_START_REQUEST"},
+        {"sourcePath", sourcePath},
+        {"timeoutMs", timeoutMs}
+    }.dump());
+}
+
+void CollabClient::cancelSharedExecution() {
+    if (!authenticated_) {
+        return;
+    }
+    sendJson(nlohmann::json{
+        {"type", "EXEC_CANCEL_REQUEST"}
+    }.dump());
+}
+
 bool CollabClient::isAuthenticated() const noexcept {
     return authenticated_;
 }
@@ -444,6 +464,35 @@ void CollabClient::onTextMessageReceived(const QString& message) {
         }
         emit activeFileChanged(QString::fromStdString(uid), QString::fromStdString(name),
                                QString::fromStdString(color), QString::fromStdString(docId));
+        return;
+    }
+
+    if (type == "SHARED_EXEC_STATE" || type == "SHARED_EXEC_FINISHED") {
+        SharedExecutionStatus st;
+        st.jobId = j.value("jobId", std::uint64_t{0});
+        st.workspaceId = j.value("workspaceId", std::string{});
+        st.initiatorUserId = j.value("initiatorUserId", std::string{});
+        st.initiatorName = j.value("initiatorName", std::string{});
+        st.sourcePath = j.value("sourcePath", std::string{});
+        st.state = j.value("state", std::string{});
+        st.exitCode = j.value("exitCode", 0);
+        st.termSignal = j.value("termSignal", 0);
+        st.timedOut = j.value("timedOut", false);
+        st.cancelled = j.value("cancelled", false);
+        st.summary = j.value("summary", std::string{});
+        if (type == "SHARED_EXEC_STATE") {
+            emit sharedExecutionStateChanged(st);
+        } else {
+            emit sharedExecutionFinished(st);
+        }
+        return;
+    }
+
+    if (type == "SHARED_EXEC_OUTPUT") {
+        const quint64 jid = static_cast<quint64>(j.value("jobId", std::uint64_t{0}));
+        const QString stream = QString::fromStdString(j.value("stream", std::string{"stdout"}));
+        const QString chunk = QString::fromStdString(j.value("chunk", std::string{}));
+        emit sharedExecutionOutput(jid, stream, chunk);
         return;
     }
 

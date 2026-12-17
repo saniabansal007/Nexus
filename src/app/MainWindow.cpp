@@ -125,6 +125,27 @@ MainWindow::MainWindow(QWidget* parent)
                 }
                 statusBar()->showMessage(QStringLiteral("Collab error: %1").arg(msg), 5000);
             });
+    connect(collabClient_.get(), &forge::collab::CollabClient::sharedExecutionStateChanged, this,
+            [this](const forge::collab::SharedExecutionStatus& st) {
+                if (collabPanelWidget_) {
+                    if (st.state == "BUILDING") {
+                        collabPanelWidget_->clearSharedExecutionOutput();
+                    }
+                    collabPanelWidget_->setSharedExecutionState(st, false);
+                }
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::sharedExecutionOutput, this,
+            [this](quint64, const QString& stream, const QString& chunk) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->appendSharedExecutionOutput(stream, chunk);
+                }
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::sharedExecutionFinished, this,
+            [this](const forge::collab::SharedExecutionStatus& st) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->setSharedExecutionState(st, true);
+                }
+            });
     connect(collabClient_.get(), &forge::collab::CollabClient::membersUpdated, this,
             [this](const std::vector<forge::collab::CollabUser>& members) {
                 if (collabPanelWidget_) {
@@ -753,6 +774,23 @@ void MainWindow::setupBottomPanelDock() {
 
     bottomDock_->setWidget(bottomTabs_);
     addDockWidget(Qt::BottomDockWidgetArea, bottomDock_);
+
+    connect(collabPanelWidget_, &collab::CollabPanelWidget::sharedRunRequested, this, [this]() {
+        if (!collabClient_ || !collabClient_->isAuthenticated()) {
+            return;
+        }
+        const int idx = editorTabs_->currentIndex();
+        if (idx < 0 || editorAt(idx) == nullptr) {
+            return;
+        }
+        const std::string docId = relativeDocIdForPath(editorTabs_->tabToolTip(idx));
+        collabClient_->startSharedExecution(docId);
+    });
+    connect(collabPanelWidget_, &collab::CollabPanelWidget::sharedCancelRequested, this, [this]() {
+        if (collabClient_ && collabClient_->isAuthenticated()) {
+            collabClient_->cancelSharedExecution();
+        }
+    });
 
     if (auto* viewMenu = menuBar()->findChild<QMenu*>(QStringLiteral("ViewMenu"))) {
         viewMenu->addAction(bottomDock_->toggleViewAction());
@@ -2123,6 +2161,8 @@ void MainWindow::onHostCollabSessionRequested(bool showDialog) {
     hostedWorkspaceId_ = QString::fromStdString(wsRes.workspaceId);
     hostedEditorToken_ = QString::fromStdString(editorInv.invitation.token);
     hostedViewerToken_ = QString::fromStdString(viewerInv.invitation.token);
+    collabServer_->sessionManager().setWorkspaceRoot(
+        wsRes.workspaceId, workspaceManager_.current().rootPath);
 
     joinCollabSession(collabServer_->url(), wsRes.workspaceId, hostInv.invitation.token,
                       "Host", wsRes.ownerUserId);

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "collab/CollabSessionManager.hpp"
+#include "execution/IBuildService.hpp"
+#include "execution/IExecutionService.hpp"
 
 #include <QHostAddress>
 #include <QObject>
@@ -54,6 +56,31 @@ private:
         ParticipantRole role{ParticipantRole::Viewer};
     };
 
+    struct ActiveSharedJob {
+        forge::execution::JobId jobId{0};
+        std::string workspaceId;
+        std::string initiatorUserId;
+        std::string initiatorName;
+        std::string sourcePath;
+        bool building{false};
+        bool running{false};
+        bool cancelRequested{false};
+        std::string cancelReason;
+    };
+
+    void handleExecStartRequest(const ClientConnection& conn, QWebSocket* socket,
+                                const nlohmann::json& payload);
+    void handleExecCancelRequest(const ClientConnection& conn, QWebSocket* socket);
+    void cancelActiveJobForWorkspace(const std::string& workspaceId, const std::string& reason);
+    void broadcastSharedExecState(const ActiveSharedJob& job, const std::string& state);
+    void broadcastSharedExecFinished(const ActiveSharedJob& job,
+                                     const std::string& state,
+                                     int exitCode,
+                                     int termSignal,
+                                     bool timedOut,
+                                     bool cancelled,
+                                     const std::string& summary);
+
     void sendJson(QWebSocket* socket, const nlohmann::json& payload);
     void sendError(QWebSocket* socket, const std::string& code, const std::string& message);
     void broadcastToWorkspace(const std::string& workspaceId,
@@ -62,6 +89,10 @@ private:
 
     std::unique_ptr<QWebSocketServer> wsServer_;
     CollabSessionManager sessionManager_;
+    std::unique_ptr<forge::execution::IBuildService> buildService_;
+    std::unique_ptr<forge::execution::IExecutionService> executionService_;
+    forge::execution::JobId nextExecJobId_{1};
+    std::unordered_map<std::string, ActiveSharedJob> activeSharedJobs_;
     std::unordered_map<QWebSocket*, ClientConnection> clients_;
     std::unordered_map<std::string, CursorPresence> presences_;
 };

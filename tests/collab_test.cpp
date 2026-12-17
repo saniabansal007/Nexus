@@ -3,8 +3,10 @@
 #include "collab/CollabSessionManager.hpp"
 #include "collab/CrdtDocument.hpp"
 
+#include <QTemporaryDir>
 #include <QWebSocket>
 #include <QtTest/QtTest>
+#include <fstream>
 #include <nlohmann/json.hpp>
 
 using namespace forge::collab;
@@ -33,6 +35,9 @@ private slots:
     void simultaneousConflictingFileOpsResolveDeterministicallyWithoutOverwrite();
     void fileCreateRenameDeleteAndActiveFileSyncOverWebSocket();
     void reconnectSyncsMissedFileOpsAndCollaboratorStatus();
+    void sharedExecutionEnforcesPermissionsOnServer();
+    void sharedExecutionStreamsOutputAndReportsExitStatus();
+    void sharedExecutionTimeoutAndInitiatorDisconnect();
 };
 
 void ForgeCollabTest::createsWorkspaceIssuesExpiringTokensAndRejoinsWithStableIds() {
@@ -685,6 +690,190 @@ void ForgeCollabTest::reconnectSyncsMissedFileOpsAndCollaboratorStatus() {
         }
         return hasCreated && hasRenamed;
     }, 5000));
+}
+
+void ForgeCollabTest::sharedExecutionEnforcesPermissionsOnServer() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto srcFile = std::filesystem::path(tmp.path().toStdString()) / "prog.cpp";
+    {
+        std::ofstream out(srcFile);
+        out << "int main() { return 0; }\n";
+    }
+
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+    const auto ws = server.sessionManager().createWorkspace("Exec RBAC", "Host");
+    server.sessionManager().setWorkspaceRoot(ws.workspaceId, tmp.path().toStdString());
+
+    const auto viewerInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Viewer, std::chrono::seconds(300));
+    const auto editorInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Editor, std::chrono::seconds(300));
+    const auto execInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Executor, std::chrono::seconds(300));
+
+    CollabClient viewer;
+    CollabClient editor;
+    CollabClient executor;
+    viewer.setAutoReconnect(false);
+    editor.setAutoReconnect(false);
+    executor.setAutoReconnect(false);
+
+    QString viewerErr;
+    QString editorErr;
+    QString execErr;
+    connect(&viewer, &CollabClient::errorReceived, &viewer,
+            [&](const QString& code, const QString&) { viewerErr = code; });
+    connect(&editor, &CollabClient::errorReceived, &editor,
+            [&](const QString& code, const QString&) { editorErr = code; });
+    connect(&executor, &CollabClient::errorReceived, &executor,
+            [&](const QString& code, const QString&) { execErr = code; });
+
+    viewer.connectAndJoin(server.url(), ws.workspaceId, viewerInv.invitation.token, "Viewer");
+    editor.connectAndJoin(server.url(), ws.workspaceId, editorInv.invitation.token, "Editor");
+    executor.connectAndJoin(server.url(), ws.workspaceId, execInv.invitation.token, "Executor");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewer.isAuthenticated() && editor.isAuthenticated() &&
+               executor.isAuthenticated();
+    }, 5000));
+
+    // Viewer and Editor cannot execute commands (server-side check).
+    viewer.startSharedExecution("prog.cpp");
+    editor.startSharedExecution("prog.cpp");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewerErr == QStringLiteral("PERMISSION_DENIED") &&
+               editorErr == QStringLiteral("PERMISSION_DENIED");
+    }, 5000));
+
+    // Executor cannot traverse outside workspace.
+    executor.startSharedExecution("../outside.cpp");
+    QVERIFY(QTest::qWaitFor([&]() { return execErr == QStringLiteral("INVALID_PATH"); }, 5000));
+}
+
+void ForgeCollabTest::sharedExecutionStreamsOutputAndReportsExitStatus() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto srcFile = std::filesystem::path(tmp.path().toStdString()) / "shared_prog.cpp";
+    {
+        std::ofstream out(srcFile);
+        out << "#include <iostream>\n"
+               "int main() {\n"
+               "    std::cout << \"SHARED_OUT_OK\\n\";\n"
+               "    return 7;\n"
+               "}\n";
+    }
+
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+    const auto ws = server.sessionManager().createWorkspace("Shared Exec", "Host");
+    server.sessionManager().setWorkspaceRoot(ws.workspaceId, tmp.path().toStdString());
+
+    const auto execInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Executor, std::chrono::seconds(300));
+    const auto viewerInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Viewer, std::chrono::seconds(300));
+
+    CollabClient executor;
+    CollabClient viewer;
+    executor.setAutoReconnect(false);
+    viewer.setAutoReconnect(false);
+
+    QString viewerOut;
+    std::vector<SharedExecutionStatus> viewerStates;
+    std::optional<SharedExecutionStatus> viewerFinished;
+    connect(&viewer, &CollabClient::sharedExecutionOutput, &viewer,
+            [&](quint64, const QString&, const QString& chunk) { viewerOut += chunk; });
+    connect(&viewer, &CollabClient::sharedExecutionStateChanged, &viewer,
+            [&](const SharedExecutionStatus& st) { viewerStates.push_back(st); });
+    connect(&viewer, &CollabClient::sharedExecutionFinished, &viewer,
+            [&](const SharedExecutionStatus& st) { viewerFinished = st; });
+
+    executor.connectAndJoin(server.url(), ws.workspaceId, execInv.invitation.token, "AliceExec");
+    viewer.connectAndJoin(server.url(), ws.workspaceId, viewerInv.invitation.token, "BobView");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return executor.isAuthenticated() && viewer.isAuthenticated();
+    }, 5000));
+
+    executor.startSharedExecution("shared_prog.cpp", 5000);
+    QVERIFY(QTest::qWaitFor([&]() { return viewerFinished.has_value(); }, 15000));
+
+    QVERIFY(!viewerStates.empty());
+    QCOMPARE(viewerStates.front().initiatorName, std::string("AliceExec"));
+    QVERIFY(viewerOut.contains(QStringLiteral("SHARED_OUT_OK")));
+    QCOMPARE(viewerFinished->state, std::string("FAILED"));
+    QCOMPARE(viewerFinished->exitCode, 7);
+}
+
+void ForgeCollabTest::sharedExecutionTimeoutAndInitiatorDisconnect() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto srcFile = std::filesystem::path(tmp.path().toStdString()) / "loop.cpp";
+    {
+        std::ofstream out(srcFile);
+        out << "#include <chrono>\n"
+               "#include <thread>\n"
+               "int main() {\n"
+               "    while (true) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }\n"
+               "    return 0;\n"
+               "}\n";
+    }
+
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+    const auto ws = server.sessionManager().createWorkspace("Timeout & Disconnect", "Host");
+    server.sessionManager().setWorkspaceRoot(ws.workspaceId, tmp.path().toStdString());
+
+    const auto execInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Executor, std::chrono::seconds(300));
+    const auto viewerInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Viewer, std::chrono::seconds(300));
+
+    CollabClient executor;
+    CollabClient viewer;
+    executor.setAutoReconnect(false);
+    viewer.setAutoReconnect(false);
+
+    QString execErr;
+    std::optional<SharedExecutionStatus> viewerFinished;
+    bool isRunning = false;
+    connect(&executor, &CollabClient::errorReceived, &executor,
+            [&](const QString& code, const QString&) { execErr = code; });
+    connect(&viewer, &CollabClient::sharedExecutionStateChanged, &viewer,
+            [&](const SharedExecutionStatus& st) {
+                if (st.state == "RUNNING") {
+                    isRunning = true;
+                }
+            });
+    connect(&viewer, &CollabClient::sharedExecutionFinished, &viewer,
+            [&](const SharedExecutionStatus& st) { viewerFinished = st; });
+
+    executor.connectAndJoin(server.url(), ws.workspaceId, execInv.invitation.token, "ExecUser");
+    viewer.connectAndJoin(server.url(), ws.workspaceId, viewerInv.invitation.token, "ViewUser");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return executor.isAuthenticated() && viewer.isAuthenticated();
+    }, 5000));
+
+    // 1. Timeout + single-active-job enforcement
+    executor.startSharedExecution("loop.cpp", 1000);
+    QVERIFY(QTest::qWaitFor([&]() { return isRunning; }, 10000));
+    executor.startSharedExecution("loop.cpp", 1000); // Second concurrent run must fail with EXECUTION_BUSY
+    QVERIFY(QTest::qWaitFor([&]() { return execErr == QStringLiteral("EXECUTION_BUSY"); }, 5000));
+
+    QVERIFY(QTest::qWaitFor([&]() { return viewerFinished.has_value(); }, 10000));
+    QCOMPARE(viewerFinished->state, std::string("TIMED_OUT"));
+    QVERIFY(viewerFinished->timedOut);
+
+    // 2. Initiator disconnect cancels active shared execution
+    viewerFinished.reset();
+    isRunning = false;
+    executor.startSharedExecution("loop.cpp", 10000);
+    QVERIFY(QTest::qWaitFor([&]() { return isRunning; }, 10000));
+
+    executor.disconnectFromSession();
+    QVERIFY(QTest::qWaitFor([&]() { return viewerFinished.has_value(); }, 10000));
+    QCOMPARE(viewerFinished->state, std::string("CANCELLED"));
+    QVERIFY(viewerFinished->cancelled);
 }
 
 QTEST_MAIN(ForgeCollabTest)

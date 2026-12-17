@@ -1,10 +1,14 @@
 #include "CollabPanelWidget.hpp"
 
 #include <QColor>
+#include <QHBoxLayout>
 #include <QHeaderView>
+#include <QLabel>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QSplitter>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
@@ -34,17 +38,58 @@ CollabPanelWidget::CollabPanelWidget(QWidget* parent) : QWidget(parent) {
         QStringLiteral("background-color: #16181c; color: #dce0e8; border: 1px solid #2c313a;"));
     splitter->addWidget(membersTable_);
 
-    logView_ = new QPlainTextEdit(splitter);
+    auto* rightTabs = new QTabWidget(splitter);
+
+    logView_ = new QPlainTextEdit(rightTabs);
     logView_->setReadOnly(true);
     logView_->setMaximumBlockCount(1000);
     logView_->setStyleSheet(
         QStringLiteral("background-color: #16181c; color: #dce0e8; font-family: monospace; "
                        "border: 1px solid #2c313a;"));
-    splitter->addWidget(logView_);
+    rightTabs->addTab(logView_, QStringLiteral("Sync Log"));
+
+    auto* sharedExecPane = new QWidget(rightTabs);
+    auto* sharedLayout = new QVBoxLayout(sharedExecPane);
+    sharedLayout->setContentsMargins(4, 4, 4, 4);
+    sharedLayout->setSpacing(4);
+
+    auto* execBar = new QHBoxLayout();
+    sharedRunBtn_ = new QPushButton(QStringLiteral("Run Shared"), sharedExecPane);
+    sharedCancelBtn_ = new QPushButton(QStringLiteral("Cancel"), sharedExecPane);
+    sharedCancelBtn_->setEnabled(false);
+    sharedPolicyLabel_ = new QLabel(
+        QStringLiteral("Policy: 1 active run/workspace (forge-execd sandbox)"),
+        sharedExecPane);
+    sharedPolicyLabel_->setStyleSheet(QStringLiteral("color: #7f848e;"));
+
+    execBar->addWidget(sharedRunBtn_);
+    execBar->addWidget(sharedCancelBtn_);
+    execBar->addWidget(sharedPolicyLabel_, 1);
+    sharedLayout->addLayout(execBar);
+
+    sharedExecStatusLabel_ = new QLabel(QStringLiteral("Shared Run: Idle"), sharedExecPane);
+    sharedExecStatusLabel_->setStyleSheet(QStringLiteral("color: #e5c07b; font-weight: 600;"));
+    sharedLayout->addWidget(sharedExecStatusLabel_);
+
+    sharedExecOutputView_ = new QPlainTextEdit(sharedExecPane);
+    sharedExecOutputView_->setReadOnly(true);
+    sharedExecOutputView_->setMaximumBlockCount(2000);
+    sharedExecOutputView_->setStyleSheet(
+        QStringLiteral("background-color: #16181c; color: #dce0e8; font-family: monospace; "
+                       "border: 1px solid #2c313a;"));
+    sharedLayout->addWidget(sharedExecOutputView_, 1);
+
+    rightTabs->addTab(sharedExecPane, QStringLiteral("Shared Run"));
+
+    splitter->addWidget(rightTabs);
     splitter->setStretchFactor(0, 3);
-    splitter->setStretchFactor(1, 2);
+    splitter->setStretchFactor(1, 3);
 
     root->addWidget(splitter, 1);
+
+    connect(sharedRunBtn_, &QPushButton::clicked, this, &CollabPanelWidget::sharedRunRequested);
+    connect(sharedCancelBtn_, &QPushButton::clicked, this,
+            &CollabPanelWidget::sharedCancelRequested);
 }
 
 void CollabPanelWidget::setMembers(const std::vector<forge::collab::CollabUser>& members) {
@@ -65,11 +110,43 @@ void CollabPanelWidget::appendLog(const QString& text, bool isError) {
         isError ? QStringLiteral("[conflict/error] ") + text.trimmed() : text.trimmed());
 }
 
+void CollabPanelWidget::setSharedExecutionState(
+    const forge::collab::SharedExecutionStatus& status, bool finished) {
+    QString text = QStringLiteral("Job #%1 | Initiator: %2 | State: %3 | %4")
+                       .arg(status.jobId)
+                       .arg(QString::fromStdString(status.initiatorName))
+                       .arg(QString::fromStdString(status.state))
+                       .arg(QString::fromStdString(status.sourcePath));
+    if (finished && !status.summary.empty()) {
+        text += QStringLiteral(" (%1)").arg(QString::fromStdString(status.summary));
+    }
+    sharedExecStatusLabel_->setText(text);
+    sharedRunBtn_->setEnabled(finished);
+    sharedCancelBtn_->setEnabled(!finished);
+}
+
+void CollabPanelWidget::appendSharedExecutionOutput(const QString& stream,
+                                                    const QString& chunk) {
+    if (chunk.isEmpty()) {
+        return;
+    }
+    sharedExecOutputView_->appendPlainText(
+        QStringLiteral("[%1] %2").arg(stream, chunk.trimmed()));
+}
+
+void CollabPanelWidget::clearSharedExecutionOutput() {
+    sharedExecOutputView_->clear();
+}
+
 void CollabPanelWidget::clearAll() {
     members_.clear();
     presencesByUserId_.clear();
     membersTable_->setRowCount(0);
     logView_->clear();
+    sharedExecOutputView_->clear();
+    sharedExecStatusLabel_->setText(QStringLiteral("Shared Run: Idle"));
+    sharedRunBtn_->setEnabled(true);
+    sharedCancelBtn_->setEnabled(false);
 }
 
 void CollabPanelWidget::rebuildTable() {
@@ -167,6 +244,14 @@ QString CollabPanelWidget::collaboratorCursorText(const QString& displayName) co
 
 QString CollabPanelWidget::activityLogText() const {
     return logView_->toPlainText();
+}
+
+QString CollabPanelWidget::sharedExecStatusText() const {
+    return sharedExecStatusLabel_->text();
+}
+
+QString CollabPanelWidget::sharedExecOutputText() const {
+    return sharedExecOutputView_->toPlainText();
 }
 
 } // namespace forge::app::collab

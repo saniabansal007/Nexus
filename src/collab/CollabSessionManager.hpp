@@ -113,6 +113,11 @@ public:
                                          const std::string& docId,
                                          std::string& errorOut);
 
+    void setWorkspaceRoot(const std::string& workspaceId,
+                          const std::filesystem::path& rootPath);
+
+    [[nodiscard]] static bool isSafeRelativePath(std::string_view path);
+
     void markDisconnected(const std::string& workspaceId, const std::string& userId);
 
     [[nodiscard]] static bool validateIncomingMessage(std::string_view rawText,

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -96,10 +98,25 @@ struct CursorPresence {
     int selEndColumn{1};
 };
 
+struct SharedExecutionStatus {
+    std::uint64_t jobId{0};
+    std::string workspaceId;
+    std::string initiatorUserId;
+    std::string initiatorName;
+    std::string sourcePath;
+    std::string state;
+    int exitCode{0};
+    int termSignal{0};
+    bool timedOut{false};
+    bool cancelled{false};
+    std::string summary;
+};
+
 struct CollabWorkspace {
     std::string workspaceId;
     std::string name;
     std::string ownerUserId;
+    std::filesystem::path hostWorkspaceRoot;
     std::unordered_map<std::string, CollabUser> members;
     std::unordered_map<std::string, InvitationToken> invitations;
     std::unordered_map<std::string, std::shared_ptr<CrdtDocument>> documents;

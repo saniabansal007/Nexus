@@ -40,6 +40,8 @@ public:
                     const std::string& newPath = {},
                     std::optional<std::uint64_t> expectedVersion = std::nullopt);
     void sendActiveFile(const std::string& docId);
+    void startSharedExecution(const std::string& sourcePath, std::uint32_t timeoutMs = 5000);
+    void cancelSharedExecution();
 
     [[nodiscard]] bool isAuthenticated() const noexcept;
     [[nodiscard]] std::string userId() const;
@@ -59,6 +61,9 @@ signals:
     void fileOpCommitted(const forge::collab::CollabFileOp& op);
     void activeFileChanged(const QString& userId, const QString& displayName,
                            const QString& colorHex, const QString& docId);
+    void sharedExecutionStateChanged(const forge::collab::SharedExecutionStatus& status);
+    void sharedExecutionOutput(quint64 jobId, const QString& stream, const QString& chunk);
+    void sharedExecutionFinished(const forge::collab::SharedExecutionStatus& status);
     void peerJoined(const QString& userId, const QString& displayName, const QString& role);
     void peerLeft(const QString& userId, const QString& displayName);
     void reconnecting(int attempt);

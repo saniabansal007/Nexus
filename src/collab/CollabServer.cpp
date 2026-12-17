@@ -1,9 +1,14 @@
 #include "collab/CollabServer.hpp"
+#include "execution/GccClangBuildService.hpp"
+#include "execution/WorkerExecutionService.hpp"
 
 #include <QByteArray>
+#include <QMetaObject>
 #include <QWebSocket>
 #include <QWebSocketProtocol>
 #include <QWebSocketServer>
+#include <algorithm>
+#include <fstream>
 
 namespace forge::collab {
 namespace {
@@ -33,7 +38,10 @@ std::vector<std::uint8_t> decodeBase64(const std::string& b64) {
 CollabServer::CollabServer(QObject* parent)
     : QObject(parent),
       wsServer_(std::make_unique<QWebSocketServer>(QStringLiteral("FORGE Collab Server"),
-                                                   QWebSocketServer::NonSecureMode, this)) {
+                                                   QWebSocketServer::NonSecureMode, this)),
+      buildService_(std::make_unique<forge::execution::GccClangBuildService>()),
+      executionService_(std::make_unique<forge::execution::WorkerExecutionService>(
+          FORGE_EXECD_PATH)) {
     sessionManager_.setLogCallback([this](const CollabLogEntry& entry) {
         emit logRecorded(entry);
     });
@@ -492,6 +500,16 @@ void CollabServer::onTextMessageReceived(const QString& message) {
         return;
     }
 
+    if (type == "EXEC_START_REQUEST") {
+        handleExecStartRequest(conn, socket, payload);
+        return;
+    }
+
+    if (type == "EXEC_CANCEL_REQUEST") {
+        handleExecCancelRequest(conn, socket);
+        return;
+    }
+
     sendError(socket, "UNSUPPORTED_MESSAGE", "Unsupported message type: " + type);
 }
 
@@ -515,6 +533,12 @@ void CollabServer::onClientDisconnected() {
         clients_.erase(it);
         if (conn.authenticated) {
             presences_.erase(conn.workspaceId + ":" + conn.userId);
+            if (auto jobIt = activeSharedJobs_.find(conn.workspaceId);
+                jobIt != activeSharedJobs_.end() &&
+                jobIt->second.initiatorUserId == conn.userId) {
+                cancelActiveJobForWorkspace(conn.workspaceId,
+                                            "Cancelled because initiator disconnected.");
+            }
             sessionManager_.markDisconnected(conn.workspaceId, conn.userId);
             broadcastToWorkspace(conn.workspaceId, {
                 {"type", "PEER_LEFT"},
@@ -555,6 +579,315 @@ void CollabServer::broadcastToWorkspace(const std::string& workspaceId,
             sock->sendTextMessage(text);
         }
     }
+}
+
+void CollabServer::handleExecStartRequest(const ClientConnection& conn,
+                                          QWebSocket* socket,
+                                          const nlohmann::json& payload) {
+    std::string authErr;
+    if (!sessionManager_.authorizeAction(conn.workspaceId, conn.userId,
+                                         CollabAction::ExecuteCode, authErr)) {
+        sendError(socket, "PERMISSION_DENIED", authErr);
+        return;
+    }
+
+    if (activeSharedJobs_.contains(conn.workspaceId)) {
+        const auto& existing = activeSharedJobs_.at(conn.workspaceId);
+        sendError(socket, "EXECUTION_BUSY",
+                  "Workspace permits only one active shared run at a time (job #" +
+                      std::to_string(existing.jobId) + " is active).");
+        return;
+    }
+
+    const std::string sourcePath = payload.value("sourcePath", std::string{});
+    if (!CollabSessionManager::isSafeRelativePath(sourcePath)) {
+        sendError(socket, "INVALID_PATH", "Invalid workspace-relative source path: " + sourcePath);
+        return;
+    }
+
+    const auto* wsPtr = sessionManager_.findWorkspace(conn.workspaceId);
+    if (!wsPtr || wsPtr->hostWorkspaceRoot.empty()) {
+        sendError(socket, "EXECUTION_UNAVAILABLE",
+                  "Workspace root directory is not configured on the collaboration host.");
+        return;
+    }
+
+    const std::filesystem::path wsRoot = wsPtr->hostWorkspaceRoot;
+    const std::filesystem::path absSource = wsRoot / std::filesystem::path(sourcePath);
+
+    // Materialize latest shared CRDT document content if open in the session.
+    if (const auto crdtDoc = sessionManager_.findDocument(conn.workspaceId, sourcePath)) {
+        std::error_code ec;
+        std::filesystem::create_directories(absSource.parent_path(), ec);
+        std::ofstream out(absSource, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            out << crdtDoc->text();
+        }
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(absSource, ec)) {
+        sendError(socket, "INVALID_PATH", "Source file does not exist in workspace: " + sourcePath);
+        return;
+    }
+
+    const int rawTimeout = payload.value("timeoutMs", 5000);
+    const int clampedTimeout = std::clamp(rawTimeout, 1000, 15000);
+
+    ActiveSharedJob job;
+    job.jobId = nextExecJobId_++;
+    job.workspaceId = conn.workspaceId;
+    job.initiatorUserId = conn.userId;
+    job.initiatorName = conn.displayName;
+    job.sourcePath = sourcePath;
+    job.building = true;
+    activeSharedJobs_[conn.workspaceId] = job;
+
+    sessionManager_.recordLog("INFO", "shared_exec_started", conn.workspaceId, conn.userId,
+                              "Started shared execution #" + std::to_string(job.jobId) +
+                                  " for " + sourcePath);
+    broadcastSharedExecState(job, "BUILDING");
+
+    forge::execution::BuildRequest buildReq;
+    buildReq.jobId = job.jobId;
+    buildReq.workspaceRoot = wsRoot;
+    buildReq.sourceFiles = {absSource};
+    buildReq.outputBinary =
+        std::filesystem::path("build") / ("collab_job_" + std::to_string(job.jobId));
+    buildReq.cppStandard = "c++20";
+    buildReq.debugSymbols = false;
+    buildReq.enableSandbox = true;
+
+    forge::execution::BuildCallbacks buildCb;
+    buildCb.onCompilerOutput = [this, wsId = conn.workspaceId, jid = job.jobId](
+                                   forge::execution::JobId, std::string_view chunk) {
+        const std::string text(chunk);
+        QMetaObject::invokeMethod(
+            this,
+            [this, wsId, jid, text]() {
+                if (!activeSharedJobs_.contains(wsId)) {
+                    return;
+                }
+                broadcastToWorkspace(wsId, {
+                    {"type", "SHARED_EXEC_OUTPUT"},
+                    {"jobId", jid},
+                    {"stream", "build"},
+                    {"chunk", text}
+                });
+            },
+            Qt::QueuedConnection);
+    };
+    buildCb.onCompleted = [this, wsId = conn.workspaceId, wsRoot, clampedTimeout](
+                              const forge::execution::BuildResult& result) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, wsId, wsRoot, clampedTimeout, result]() {
+                auto jobIt = activeSharedJobs_.find(wsId);
+                if (jobIt == activeSharedJobs_.end()) {
+                    return;
+                }
+                auto& activeJob = jobIt->second;
+                activeJob.building = false;
+
+                if (activeJob.cancelRequested ||
+                    result.metadata.finalState != forge::execution::JobState::Completed) {
+                    const bool wasCancelled =
+                        activeJob.cancelRequested ||
+                        result.metadata.finalState == forge::execution::JobState::Cancelled;
+                    const std::string finalState = wasCancelled ? "CANCELLED" : "FAILED";
+                    const std::string summary =
+                        wasCancelled
+                            ? (activeJob.cancelReason.empty() ? "Build cancelled" : activeJob.cancelReason)
+                            : ("Build failed (exit " +
+                               std::to_string(result.metadata.exitStatus.exitCode) + ")");
+                    ActiveSharedJob finishedCopy = activeJob;
+                    activeSharedJobs_.erase(jobIt);
+                    broadcastSharedExecFinished(finishedCopy, finalState,
+                                                result.metadata.exitStatus.exitCode,
+                                                result.metadata.exitStatus.termSignal,
+                                                false, wasCancelled, summary);
+                    return;
+                }
+
+                activeJob.running = true;
+                broadcastSharedExecState(activeJob, "RUNNING");
+
+                forge::execution::ExecutionRequest execReq;
+                execReq.jobId = activeJob.jobId;
+                execReq.workspaceRoot = wsRoot;
+                execReq.executablePath = result.outputBinary;
+                execReq.workingDirectory = wsRoot;
+                execReq.limits.timeout = std::chrono::milliseconds(clampedTimeout);
+                execReq.limits.maxTotalOutputBytes = 256 * 1024;
+                execReq.limits.maxMemoryBytes = 256ULL * 1024ULL * 1024ULL;
+                execReq.limits.maxCpuSeconds = 10;
+
+                forge::execution::ExecutionCallbacks execCb;
+                execCb.onStdout = [this, wsId, jid = activeJob.jobId](
+                                      forge::execution::JobId, std::string_view chunk) {
+                    const std::string text(chunk);
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, wsId, jid, text]() {
+                            broadcastToWorkspace(wsId, {
+                                {"type", "SHARED_EXEC_OUTPUT"},
+                                {"jobId", jid},
+                                {"stream", "stdout"},
+                                {"chunk", text}
+                            });
+                        },
+                        Qt::QueuedConnection);
+                };
+                execCb.onStderr = [this, wsId, jid = activeJob.jobId](
+                                      forge::execution::JobId, std::string_view chunk) {
+                    const std::string text(chunk);
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, wsId, jid, text]() {
+                            broadcastToWorkspace(wsId, {
+                                {"type", "SHARED_EXEC_OUTPUT"},
+                                {"jobId", jid},
+                                {"stream", "stderr"},
+                                {"chunk", text}
+                            });
+                        },
+                        Qt::QueuedConnection);
+                };
+                execCb.onCompleted = [this, wsId](const forge::execution::ExecutionResult& execRes) {
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, wsId, execRes]() {
+                            auto it = activeSharedJobs_.find(wsId);
+                            if (it == activeSharedJobs_.end()) {
+                                return;
+                            }
+                            ActiveSharedJob finished = it->second;
+                            activeSharedJobs_.erase(it);
+
+                            const bool cancelled =
+                                finished.cancelRequested ||
+                                execRes.metadata.finalState == forge::execution::JobState::Cancelled;
+                            const bool timedOut =
+                                execRes.metadata.finalState == forge::execution::JobState::TimedOut ||
+                                execRes.metadata.exitStatus.timedOut;
+                            std::string stateStr = "COMPLETED";
+                            if (cancelled) {
+                                stateStr = "CANCELLED";
+                            } else if (timedOut) {
+                                stateStr = "TIMED_OUT";
+                            } else if (execRes.metadata.finalState == forge::execution::JobState::Failed ||
+                                       execRes.metadata.exitStatus.exitCode != 0 ||
+                                       execRes.metadata.exitStatus.termSignal != 0) {
+                                stateStr = "FAILED";
+                            }
+                            std::string summary;
+                            if (cancelled) {
+                                summary = finished.cancelReason.empty() ? "Execution cancelled"
+                                                                        : finished.cancelReason;
+                            } else if (timedOut) {
+                                summary = "Execution timed out";
+                            } else {
+                                summary = "Exited with code " +
+                                          std::to_string(execRes.metadata.exitStatus.exitCode);
+                            }
+                            broadcastSharedExecFinished(
+                                finished, stateStr,
+                                execRes.metadata.exitStatus.exitCode,
+                                execRes.metadata.exitStatus.termSignal,
+                                timedOut, cancelled, summary);
+                        },
+                        Qt::QueuedConnection);
+                };
+
+                std::string execErr;
+                if (!executionService_->startExecution(execReq, std::move(execCb), execErr)) {
+                    ActiveSharedJob failedCopy = activeJob;
+                    activeSharedJobs_.erase(jobIt);
+                    broadcastSharedExecFinished(failedCopy, "FAILED", -1, 0, false, false,
+                                                execErr);
+                }
+            },
+            Qt::QueuedConnection);
+    };
+
+    std::string buildErr;
+    if (!buildService_->startBuild(buildReq, std::move(buildCb), buildErr)) {
+        ActiveSharedJob failedCopy = activeSharedJobs_[conn.workspaceId];
+        activeSharedJobs_.erase(conn.workspaceId);
+        broadcastSharedExecFinished(failedCopy, "FAILED", -1, 0, false, false, buildErr);
+    }
+}
+
+void CollabServer::handleExecCancelRequest(const ClientConnection& conn, QWebSocket* socket) {
+    std::string authErr;
+    if (!sessionManager_.authorizeAction(conn.workspaceId, conn.userId,
+                                         CollabAction::ExecuteCode, authErr)) {
+        sendError(socket, "PERMISSION_DENIED", authErr);
+        return;
+    }
+    if (!activeSharedJobs_.contains(conn.workspaceId)) {
+        sendError(socket, "NO_ACTIVE_EXECUTION", "No active shared execution in this workspace.");
+        return;
+    }
+    cancelActiveJobForWorkspace(conn.workspaceId,
+                                "Cancelled by " + conn.displayName);
+}
+
+void CollabServer::cancelActiveJobForWorkspace(const std::string& workspaceId,
+                                               const std::string& reason) {
+    auto it = activeSharedJobs_.find(workspaceId);
+    if (it == activeSharedJobs_.end()) {
+        return;
+    }
+    it->second.cancelRequested = true;
+    it->second.cancelReason = reason;
+    if (it->second.building) {
+        buildService_->cancelBuild(it->second.jobId);
+    }
+    if (it->second.running) {
+        executionService_->cancelExecution(it->second.jobId);
+    }
+    sessionManager_.recordLog("INFO", "shared_exec_cancelled", workspaceId,
+                              it->second.initiatorUserId, reason);
+}
+
+void CollabServer::broadcastSharedExecState(const ActiveSharedJob& job,
+                                            const std::string& state) {
+    broadcastToWorkspace(job.workspaceId, {
+        {"type", "SHARED_EXEC_STATE"},
+        {"jobId", job.jobId},
+        {"workspaceId", job.workspaceId},
+        {"initiatorUserId", job.initiatorUserId},
+        {"initiatorName", job.initiatorName},
+        {"sourcePath", job.sourcePath},
+        {"state", state},
+        {"policy", "single_active_job"}
+    });
+}
+
+void CollabServer::broadcastSharedExecFinished(const ActiveSharedJob& job,
+                                               const std::string& state,
+                                               int exitCode,
+                                               int termSignal,
+                                               bool timedOut,
+                                               bool cancelled,
+                                               const std::string& summary) {
+    sessionManager_.recordLog("INFO", "shared_exec_finished", job.workspaceId,
+                              job.initiatorUserId, state + ": " + summary);
+    broadcastToWorkspace(job.workspaceId, {
+        {"type", "SHARED_EXEC_FINISHED"},
+        {"jobId", job.jobId},
+        {"workspaceId", job.workspaceId},
+        {"initiatorUserId", job.initiatorUserId},
+        {"initiatorName", job.initiatorName},
+        {"sourcePath", job.sourcePath},
+        {"state", state},
+        {"exitCode", exitCode},
+        {"termSignal", termSignal},
+        {"timedOut", timedOut},
+        {"cancelled", cancelled},
+        {"summary", summary}
+    });
 }
 
 } // namespace forge::collab

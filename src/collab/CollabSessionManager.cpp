@@ -370,7 +370,8 @@ bool CollabSessionManager::validateIncomingMessage(std::string_view rawText,
     if (type != "AUTH_JOIN" && type != "ACTION_REQUEST" && type != "CREATE_INVITE" &&
         type != "CHANGE_ROLE" && type != "PING" && type != "DOC_OPEN" &&
         type != "DOC_SYNC_SV" && type != "DOC_UPDATE" && type != "PRESENCE_UPDATE" &&
-        type != "FILE_OP_REQUEST" && type != "ACTIVE_FILE_UPDATE") {
+        type != "FILE_OP_REQUEST" && type != "ACTIVE_FILE_UPDATE" &&
+        type != "EXEC_START_REQUEST" && type != "EXEC_CANCEL_REQUEST") {
         errorOut = "Unknown message type: " + type;
         return false;
     }
@@ -590,6 +591,17 @@ bool CollabSessionManager::setActiveDocument(const std::string& workspaceId,
     }
     memberIt->second.activeDocId = docId;
     return true;
+}
+
+void CollabSessionManager::setWorkspaceRoot(const std::string& workspaceId,
+                                            const std::filesystem::path& rootPath) {
+    if (auto it = workspaces_.find(workspaceId); it != workspaces_.end()) {
+        it->second.hostWorkspaceRoot = rootPath;
+    }
+}
+
+bool CollabSessionManager::isSafeRelativePath(std::string_view path) {
+    return isSafeRelativeWorkspacePath(path);
 }
 
 const CollabWorkspace* CollabSessionManager::findWorkspace(
