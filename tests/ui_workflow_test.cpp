@@ -172,6 +172,80 @@ private slots:
         window.onStopDebugRequested();
         QVERIFY(QTest::qWaitFor([&]() { return !window.isDebuggingActive(); }, 5'000));
     }
+
+    void debugInspectionNestedFramesArraysAndCrashWorkflow() {
+        if (QStandardPaths::findExecutable(QStringLiteral("gdb")).isEmpty()) {
+            QSKIP("gdb binary not installed in PATH");
+        }
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const std::filesystem::path root(tempDir.path().toStdString());
+        const auto mainCpp = root / "inspect_ui.cpp";
+        {
+            std::ofstream out(mainCpp);
+            out << "#include <csignal>\n"
+                   "int leaf(int n) {\n"
+                   "    int arr[3] = {7, 8, 9};\n"
+                   "    int total = arr[0] + n;\n"
+                   "    std::raise(SIGSEGV);\n"
+                   "    return total;\n"
+                   "}\n"
+                   "int caller(int x) {\n"
+                   "    int scaled = x * 2;\n"
+                   "    return leaf(scaled);\n"
+                   "}\n"
+                   "int main() {\n"
+                   "    return caller(5);\n"
+                   "}\n";
+        }
+
+        forge::app::MainWindow window;
+        QVERIFY(window.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(root)));
+        const QString filePath = QString::fromStdString(mainCpp.string());
+        QVERIFY(window.openFileInEditor(filePath));
+
+        // Break at line 5 inside leaf(int) before SIGSEGV.
+        window.toggleBreakpointAt(filePath, 5);
+        window.onStartDebugRequested();
+
+        // Wait for pause at leaf:5 and verify call stack, locals, array, and location.
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.debuggerPanel()->callStackCount() >= 3 &&
+                   window.debuggerPanel()->localsCount() >= 3 &&
+                   window.debuggerPanel()->locationText().contains(QStringLiteral("leaf"));
+        }, 15'000));
+
+        QCOMPARE(window.debuggerPanel()->frameFunctionAt(0), QStringLiteral("leaf"));
+        QCOMPARE(window.debuggerPanel()->frameFunctionAt(1), QStringLiteral("caller"));
+        QCOMPARE(window.debuggerPanel()->frameFunctionAt(2), QStringLiteral("main"));
+        QVERIFY(window.debuggerPanel()->localValueFor(QStringLiteral("arr"))
+                    .contains(QStringLiteral("7, 8, 9")));
+        QCOMPARE(window.debuggerPanel()->localValueFor(QStringLiteral("total")),
+                 QStringLiteral("17"));
+
+        // Evaluate selected variable/array element and an unavailable variable.
+        window.debuggerPanel()->submitExpression(QStringLiteral("arr[1]"));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.debuggerPanel()->selectedValueText().contains(
+                QStringLiteral("arr[1] = 8"));
+        }, 5'000));
+
+        window.debuggerPanel()->submitExpression(QStringLiteral("nonexistent_var"));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.debuggerPanel()->selectedValueText().contains(
+                QStringLiteral("[Unavailable]"));
+        }, 5'000));
+
+        // Continue into SIGSEGV crash and verify error banner + state are shown.
+        window.onContinueDebugRequested();
+        QVERIFY(QTest::qWaitFor([&]() {
+            return window.debuggerPanel()->errorText().contains(QStringLiteral("SIGSEGV"));
+        }, 5'000));
+
+        window.onStopDebugRequested();
+        QVERIFY(QTest::qWaitFor([&]() { return !window.isDebuggingActive(); }, 5'000));
+    }
 };
 
 QTEST_MAIN(ForgeUiWorkflowTest)

@@ -41,6 +41,11 @@ public:
     [[nodiscard]] bool removeBreakpoint(const std::string& filePath,
                                         std::uint32_t line,
                                         std::string& errorOut) override;
+    [[nodiscard]] bool requestCallStack(std::string& errorOut) override;
+    [[nodiscard]] bool requestLocals(int frameLevel, std::string& errorOut) override;
+    [[nodiscard]] bool evaluateExpression(std::string_view expression,
+                                          int frameLevel,
+                                          std::string& errorOut) override;
     bool stopSession() override;
     [[nodiscard]] bool sendRawCommand(std::string_view miCommand,
                                       std::uint64_t& tokenOut,
@@ -53,8 +58,13 @@ private:
     enum class PendingKind {
         LoadSymbols,
         SetArgs,
+        SetInferiorTty,
         BreakInsert,
         BreakDelete,
+        StackListFrames,
+        StackSelectFrame,
+        StackListVariables,
+        EvalExpression,
         ExecRun,
         ExecContinue,
         ExecInterrupt,
@@ -67,6 +77,7 @@ private:
         PendingKind kind{PendingKind::Raw};
         BreakpointSpec breakpoint;
         int gdbId{-1};
+        std::string expression;
     };
 
     void readerLoop(std::stop_token stopToken, std::chrono::milliseconds stopTimeout);
@@ -75,7 +86,8 @@ private:
     void setState(DebuggerState nextState);
     bool sendCommandLocked(PendingKind kind, std::string_view commandBody,
                            std::uint64_t& tokenOut, std::string& errorOut,
-                           BreakpointSpec breakpoint = {}, int gdbId = -1);
+                           BreakpointSpec breakpoint = {}, int gdbId = -1,
+                           std::string expression = {});
     bool sendExecutionControlCommand(PendingKind kind, std::string_view commandBody,
                                      DebuggerState requiredState, const char* actionName,
                                      std::string& errorOut);
@@ -95,6 +107,7 @@ private:
     int stdinWriteFd_{-1};
     int stdoutReadFd_{-1};
     int stderrReadFd_{-1};
+    int inferiorPtyMasterFd_{-1};
     int wakeupPipe_[2]{-1, -1};
 
     std::atomic<pid_t> childPid_{-1};

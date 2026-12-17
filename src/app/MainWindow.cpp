@@ -479,6 +479,32 @@ void MainWindow::setupBottomPanelDock() {
                     }
                 }
             });
+    connect(debuggerWidget_, &debugger::DebuggerWidget::frameSelected, this,
+            [this](int level, const QString& filePath, quint32 line) {
+                if (!filePath.isEmpty() && line > 0 && openFileInEditor(filePath)) {
+                    if (auto* ed = currentEditor()) {
+                        ed->navigateToLine(static_cast<int>(line));
+                    }
+                }
+                if (debuggerAdapter_ &&
+                    debuggerAdapter_->state() == forge::debugger::DebuggerState::Paused) {
+                    std::string err;
+                    if (!debuggerAdapter_->requestLocals(level, err)) {
+                        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+                    }
+                }
+            });
+    connect(debuggerWidget_, &debugger::DebuggerWidget::evaluateExpressionRequested, this,
+            [this](const QString& expression, int frameLevel) {
+                if (debuggerAdapter_ &&
+                    debuggerAdapter_->state() == forge::debugger::DebuggerState::Paused) {
+                    std::string err;
+                    if (!debuggerAdapter_->evaluateExpression(expression.toStdString(),
+                                                              frameLevel, err)) {
+                        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+                    }
+                }
+            });
 
     bottomDock_->setWidget(bottomTabs_);
     addDockWidget(Qt::BottomDockWidgetArea, bottomDock_);
@@ -1247,6 +1273,9 @@ void MainWindow::onStartDebugRequested() {
     req.extraFlags = {"-Wall", "-Wextra", "-O0"};
 
     debuggerWidget_->clearLog();
+    debuggerWidget_->clearErrorBanner();
+    debuggerWidget_->setCallStack({});
+    debuggerWidget_->setLocals({});
     debuggerWidget_->appendLog(QStringLiteral("Building debug target with symbols (-g -O0)..."));
     bottomTabs_->setCurrentWidget(debuggerWidget_);
     buildAction_->setEnabled(false);
@@ -1339,9 +1368,28 @@ void MainWindow::startDebugSessionForExecutable(const std::filesystem::path& exe
         QMetaObject::invokeMethod(
             this,
             [this, msg]() {
+                debuggerWidget_->setErrorBanner(msg);
                 debuggerWidget_->appendLog(msg, true);
                 statusBar()->showMessage(msg, 5000);
             },
+            Qt::QueuedConnection);
+    };
+    cb.onCallStackUpdated = [this](const std::vector<forge::debugger::StackFrame>& frames) {
+        QMetaObject::invokeMethod(
+            this, [this, frames]() { debuggerWidget_->setCallStack(frames); },
+            Qt::QueuedConnection);
+    };
+    cb.onLocalsUpdated = [this](const std::vector<forge::debugger::VariableEntry>& locals) {
+        QMetaObject::invokeMethod(
+            this, [this, locals]() { debuggerWidget_->setLocals(locals); },
+            Qt::QueuedConnection);
+    };
+    cb.onExpressionEvaluated = [this](const std::string& expr,
+                                      const forge::debugger::VariableEntry& result) {
+        const QString qExpr = QString::fromStdString(expr);
+        QMetaObject::invokeMethod(
+            this,
+            [this, qExpr, result]() { debuggerWidget_->setExpressionResult(qExpr, result); },
             Qt::QueuedConnection);
     };
     cb.onBreakpointUpdated = [this](const forge::debugger::BreakpointInfo& updated) {
@@ -1460,6 +1508,8 @@ void MainWindow::onStopDebugRequested() {
     debuggerAdapter_->stopSession();
     clearAllExecutionLineMarkers();
     debuggerWidget_->setLocation(forge::debugger::DebugFrameLocation{});
+    debuggerWidget_->setCallStack({});
+    debuggerWidget_->setLocals({});
     updateDebuggerActionStates();
 }
 

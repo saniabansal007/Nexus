@@ -51,3 +51,9 @@ FORGE is organized into focused C++20 modules so non-UI domain logic stays decou
   - Session states progress across `Idle`, `Starting`, `LoadingSymbols` (`-file-exec-and-symbols`), `Ready`, `Running` (`-exec-run` / `*running`), `Paused` (`*stopped`), `Stopping`, and `Error` (e.g., symbol load failure or missing GDB/executable).
   - `stopSession()` and `~GdbMiAdapter()` send `-gdb-exit`, wake the reader thread, wait up to `stopTimeout`, and fall back to `SIGTERM`/`SIGKILL` on the child process group followed by `waitpid` reaping so no zombie processes remain.
 - **Runtime Requirement**: Live debugging requires `gdb` with `--interpreter=mi3` installed on the host. If `gdb` is missing, `GdbMiAdapter::startSession()` fails cleanly with a descriptive error.
+- **Stack & Variable Inspection (`GDB/MI`)**:
+  - When the target pauses, `GdbMiAdapter` issues `-stack-list-frames` and `-stack-list-variables --all-values` automatically, and supports frame selection (`-stack-select-frame`) and expression evaluation (`-data-evaluate-expression`) for the selected variable inspector in `DebuggerWidget`.
+  - **Limitations**:
+    - Values optimized out by the compiler (`<optimized out>`), unavailable memory (`<unavailable>`), or invalid expressions are flagged as `Unavailable` rather than inferred from source text.
+    - Variable values longer than 256 characters (for example large arrays or structs) are truncated in the UI (`[Truncated]`) to keep updates responsive; individual elements can be inspected via expressions (e.g. `arr[1]`).
+    - Multi-threaded thread-switching and expandable MI variable-object trees (`-var-create` / `-var-list-children`) are not yet implemented; inspection targets the active stopped thread.

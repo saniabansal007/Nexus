@@ -33,12 +33,16 @@ private slots:
     void parsesAsyncStoppedAndRunningRecords();
     void parsesNotifyStatusAndStreamRecords();
     void rejectsMalformedMiLinesGracefully();
+    void buffersSplitTokenAndResultAcrossStdoutChunks();
+    void parsesMultipleRecordsInSingleChunk();
+    void adapterHandlesSplitTokenChunkAndLogsRawStreams();
     void adapterFailsCleanlyOnMissingExecutableOrGdb();
     void adapterAsyncSessionLifecycleWithMiResponder();
     void adapterReportsSymbolLoadError();
     void liveGdbSessionLoadsSymbolsHitsBreakpointAndStops();
     void liveGdbSteppingLoopBreakpointsAndInvalidBreakpoint();
     void liveGdbInterruptAndUnexpectedCrash();
+    void liveGdbInspectsNestedFramesLocalsArraysAndCrash();
 };
 
 void ForgeDebuggerTest::parsesResultDoneAndNestedTupleList() {
@@ -159,6 +163,153 @@ void ForgeDebuggerTest::rejectsMalformedMiLinesGracefully() {
 
     QVERIFY(!GdbMiParser::parseLine("?unknown", rec, err));
     QVERIFY(!err.empty());
+}
+
+void ForgeDebuggerTest::buffersSplitTokenAndResultAcrossStdoutChunks() {
+    GdbMiLineBuffer buf;
+
+    // Chunk 1: only token "3" arrives without a trailing newline.
+    buf.append("3");
+    QVERIFY(buf.takeCompleteLines().empty());
+    QCOMPARE(std::string(buf.pendingData()), std::string("3"));
+
+    // Chunk 2: rest of result record + partial async record.
+    buf.append("^done,bkpt={number=\"1\",file=\"main.cpp\",line=\"10\"}\n*sto");
+    auto lines = buf.takeCompleteLines();
+    QCOMPARE(lines.size(), std::size_t{1});
+    QCOMPARE(std::string(buf.pendingData()), std::string("*sto"));
+
+    MiRecord rec;
+    std::string err;
+    QVERIFY2(GdbMiParser::parseLine(lines[0], rec, err), qPrintable(QString::fromStdString(err)));
+    QCOMPARE(rec.kind, MiRecordKind::Result);
+    QVERIFY(rec.token.has_value());
+    QCOMPARE(*rec.token, std::uint64_t{3});
+    QCOMPARE(rec.recordClass, std::string("done"));
+    const MiValue* bkpt = rec.findResult("bkpt");
+    QVERIFY(bkpt != nullptr);
+    QCOMPARE(bkpt->getStringField("number").value_or(""), std::string("1"));
+
+    // Chunk 3: completes *stopped and splits (gdb) prompt.
+    buf.append("pped,reason=\"end-stepping-range\"\n(gd");
+    lines = buf.takeCompleteLines();
+    QCOMPARE(lines.size(), std::size_t{1});
+    QCOMPARE(std::string(buf.pendingData()), std::string("(gd"));
+    QVERIFY(GdbMiParser::parseLine(lines[0], rec, err));
+    QCOMPARE(rec.kind, MiRecordKind::ExecAsync);
+    QCOMPARE(rec.recordClass, std::string("stopped"));
+
+    // Chunk 4: completes prompt.
+    buf.append("b)\r\n");
+    lines = buf.takeCompleteLines();
+    QCOMPARE(lines.size(), std::size_t{1});
+    QVERIFY(buf.pendingData().empty());
+    QVERIFY(GdbMiParser::parseLine(lines[0], rec, err));
+    QCOMPARE(rec.kind, MiRecordKind::Prompt);
+}
+
+void ForgeDebuggerTest::parsesMultipleRecordsInSingleChunk() {
+    GdbMiLineBuffer buf;
+    buf.append(
+        "1^done\n"
+        "*running,thread-id=\"all\"\n"
+        "~\"console line\\n\"\n"
+        "(gdb)\n");
+
+    const auto lines = buf.takeCompleteLines();
+    QCOMPARE(lines.size(), std::size_t{4});
+    QVERIFY(buf.pendingData().empty());
+
+    std::vector<MiRecord> records(4);
+    std::string err;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        QVERIFY2(GdbMiParser::parseLine(lines[i], records[i], err),
+                 qPrintable(QString::fromStdString(err)));
+    }
+    QCOMPARE(records[0].kind, MiRecordKind::Result);
+    QCOMPARE(*records[0].token, std::uint64_t{1});
+    QCOMPARE(records[1].kind, MiRecordKind::ExecAsync);
+    QCOMPARE(records[1].recordClass, std::string("running"));
+    QCOMPARE(records[2].kind, MiRecordKind::ConsoleStream);
+    QCOMPARE(records[2].streamText, std::string("console line\n"));
+    QCOMPARE(records[3].kind, MiRecordKind::Prompt);
+}
+
+void ForgeDebuggerTest::adapterHandlesSplitTokenChunkAndLogsRawStreams() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dummyExe = tmp.filePath("app_split");
+    QFile f(dummyExe);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("elf");
+    f.close();
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    DebuggerState curState = DebuggerState::Idle;
+    std::vector<DebuggerError> errors;
+    std::vector<std::string> rawStdout;
+    std::vector<std::string> rawStderr;
+    std::optional<MiRecord> splitResult;
+    std::uint64_t splitTok = 0;
+    bool ended = false;
+
+    DebuggerCallbacks cb;
+    cb.onStateChanged = [&](DebuggerState next, DebuggerState) {
+        std::lock_guard<std::mutex> lock(mtx);
+        curState = next;
+        cv.notify_all();
+    };
+    cb.onError = [&](const DebuggerError& e) {
+        std::lock_guard<std::mutex> lock(mtx);
+        errors.push_back(e);
+        cv.notify_all();
+    };
+    cb.onOutput = [&](std::string_view stream, std::string_view text) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (stream == "gdb-stdout") {
+            rawStdout.emplace_back(text);
+        } else if (stream == "gdb-stderr") {
+            rawStderr.emplace_back(text);
+        }
+        cv.notify_all();
+    };
+    cb.onMiRecord = [&](const MiRecord& rec) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (rec.kind == MiRecordKind::Result && splitTok != 0 && rec.token == splitTok) {
+            splitResult = rec;
+            cv.notify_all();
+        }
+    };
+    cb.onSessionEnded = [&](int, int) {
+        std::lock_guard<std::mutex> lock(mtx);
+        ended = true;
+        cv.notify_all();
+    };
+
+    GdbMiAdapter adapter;
+    DebugSessionConfig cfg;
+    cfg.gdbPath = FORGE_MOCK_GDB_PATH;
+    cfg.executablePath = dummyExe.toStdString();
+
+    std::string err;
+    QVERIFY2(adapter.startSession(cfg, std::move(cb), err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] { return curState == DebuggerState::Ready; }));
+
+    QVERIFY2(adapter.sendRawCommand("-split-chunk-test", splitTok, err),
+             qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return splitResult.has_value() && !rawStderr.empty() && !rawStdout.empty();
+    }));
+
+    QVERIFY(errors.empty());
+    QCOMPARE(splitResult->recordClass, std::string("done"));
+    QCOMPARE(splitResult->getStringResult("chunk").value_or(""), std::string("reassembled"));
+    QVERIFY(std::find(rawStderr.begin(), rawStderr.end(), "mock gdb stderr diagnostic") !=
+            rawStderr.end());
+
+    QVERIFY(adapter.stopSession());
+    QVERIFY(waitUntil(mtx, cv, [&] { return ended; }));
 }
 
 void ForgeDebuggerTest::adapterFailsCleanlyOnMissingExecutableOrGdb() {
@@ -646,6 +797,140 @@ void ForgeDebuggerTest::liveGdbInterruptAndUnexpectedCrash() {
     QVERIFY(waitUntil(mtx, cv, [&] {
         return curState == DebuggerState::Paused && !errors.empty() &&
                termReason == "signal-received:SIGSEGV";
+    }, std::chrono::milliseconds(5000)));
+
+    QVERIFY(adapter.stopSession());
+    QVERIFY(waitUntil(mtx, cv, [&] { return ended; }, std::chrono::milliseconds(5000)));
+}
+
+void ForgeDebuggerTest::liveGdbInspectsNestedFramesLocalsArraysAndCrash() {
+    const QString gdbPath = QStandardPaths::findExecutable(QStringLiteral("gdb"));
+    const QString cxxPath = QStandardPaths::findExecutable(QStringLiteral("g++"));
+    if (gdbPath.isEmpty() || cxxPath.isEmpty()) {
+        QSKIP("gdb or g++ not installed in PATH");
+    }
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString srcPath = tmp.filePath(QStringLiteral("inspect_nested.cpp"));
+    const QString binPath = tmp.filePath(QStringLiteral("inspect_nested"));
+
+    {
+        QFile src(srcPath);
+        QVERIFY(src.open(QIODevice::WriteOnly | QIODevice::Text));
+        src.write(
+            "#include <csignal>\n"
+            "int inner(int depth) {\n"
+            "    int nums[4] = {10, 20, 30, 40};\n"
+            "    int sum = nums[0] + depth;\n"
+            "    std::raise(SIGSEGV);\n"
+            "    return sum;\n"
+            "}\n"
+            "int outer(int val) {\n"
+            "    int localOuter = val * 3;\n"
+            "    return inner(localOuter);\n"
+            "}\n"
+            "int main() {\n"
+            "    return outer(5);\n"
+            "}\n");
+    }
+
+    QProcess compiler;
+    compiler.start(cxxPath, {QStringLiteral("-g"), QStringLiteral("-O0"), srcPath,
+                             QStringLiteral("-o"), binPath});
+    QVERIFY2(compiler.waitForFinished(15000), "g++ compile timed out");
+    QCOMPARE(compiler.exitCode(), 0);
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    DebuggerState curState = DebuggerState::Idle;
+    std::vector<StackFrame> latestFrames;
+    std::vector<VariableEntry> latestLocals;
+    std::vector<std::pair<std::string, VariableEntry>> evaluated;
+    std::vector<DebuggerError> errors;
+    bool ended = false;
+
+    DebuggerCallbacks cb;
+    cb.onStateChanged = [&](DebuggerState next, DebuggerState) {
+        std::lock_guard<std::mutex> lock(mtx);
+        curState = next;
+        cv.notify_all();
+    };
+    cb.onCallStackUpdated = [&](const std::vector<StackFrame>& frames) {
+        std::lock_guard<std::mutex> lock(mtx);
+        latestFrames = frames;
+        cv.notify_all();
+    };
+    cb.onLocalsUpdated = [&](const std::vector<VariableEntry>& locals) {
+        std::lock_guard<std::mutex> lock(mtx);
+        latestLocals = locals;
+        cv.notify_all();
+    };
+    cb.onExpressionEvaluated = [&](const std::string& expr, const VariableEntry& res) {
+        std::lock_guard<std::mutex> lock(mtx);
+        evaluated.emplace_back(expr, res);
+        cv.notify_all();
+    };
+    cb.onError = [&](const DebuggerError& e) {
+        std::lock_guard<std::mutex> lock(mtx);
+        errors.push_back(e);
+        cv.notify_all();
+    };
+    cb.onSessionEnded = [&](int, int) {
+        std::lock_guard<std::mutex> lock(mtx);
+        ended = true;
+        cv.notify_all();
+    };
+
+    GdbMiAdapter adapter;
+    DebugSessionConfig cfg;
+    cfg.gdbPath = gdbPath.toStdString();
+    cfg.executablePath = binPath.toStdString();
+    cfg.initialBreakpoints = {BreakpointSpec{srcPath.toStdString(), 5, true}};
+
+    std::string err;
+    QVERIFY2(adapter.startSession(cfg, std::move(cb), err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] { return curState == DebuggerState::Ready; },
+                      std::chrono::milliseconds(5000)));
+
+    QVERIFY2(adapter.runTarget(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && latestFrames.size() >= 3 &&
+               !latestLocals.empty();
+    }, std::chrono::milliseconds(5000)));
+
+    // Verify nested call stack: inner -> outer -> main
+    QCOMPARE(latestFrames[0].function, std::string("inner"));
+    QCOMPARE(latestFrames[1].function, std::string("outer"));
+    QCOMPARE(latestFrames[2].function, std::string("main"));
+
+    // Verify local array and scalar in frame 0
+    bool foundNums = false;
+    bool foundSum = false;
+    for (const auto& v : latestLocals) {
+        if (v.name == "nums" && v.value.find("10, 20, 30, 40") != std::string::npos) {
+            foundNums = true;
+        }
+        if (v.name == "sum" && v.value == "25") {
+            foundSum = true;
+        }
+    }
+    QVERIFY(foundNums);
+    QVERIFY(foundSum);
+
+    // Evaluate selected array element and an unavailable symbol
+    QVERIFY2(adapter.evaluateExpression("nums[2]", 0, err), qPrintable(QString::fromStdString(err)));
+    QVERIFY2(adapter.evaluateExpression("missing_sym", 0, err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] { return evaluated.size() >= 2; },
+                      std::chrono::milliseconds(5000)));
+    QCOMPARE(evaluated[0].second.value, std::string("30"));
+    QVERIFY(!evaluated[0].second.unavailable);
+    QVERIFY(evaluated[1].second.unavailable);
+
+    // Continue into SIGSEGV crash and verify error + stack remain inspectable
+    QVERIFY2(adapter.continueExecution(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && !errors.empty();
     }, std::chrono::milliseconds(5000)));
 
     QVERIFY(adapter.stopSession());

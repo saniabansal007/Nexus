@@ -4,8 +4,23 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace forge::debugger {
+
+/// Persistent line buffer for asynchronous GDB/MI stdout/stderr streams.
+/// Accumulates arbitrary byte chunks and emits only complete newline-terminated lines,
+/// preserving incomplete trailing fragments (e.g. a split token like "3") for the next read.
+class GdbMiLineBuffer {
+public:
+    void append(std::string_view chunk);
+    [[nodiscard]] std::vector<std::string> takeCompleteLines();
+    [[nodiscard]] std::string_view pendingData() const noexcept;
+    void clear() noexcept;
+
+private:
+    std::string buffer_;
+};
 
 /// Stateless parser for GDB Machine Interface (GDB/MI) output lines.
 class GdbMiParser {

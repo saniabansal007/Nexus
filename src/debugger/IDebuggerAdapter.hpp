@@ -50,6 +50,17 @@ public:
                                                 std::uint32_t line,
                                                 std::string& errorOut) = 0;
 
+    /// Queries the current call stack frames (-stack-list-frames).
+    [[nodiscard]] virtual bool requestCallStack(std::string& errorOut) = 0;
+
+    /// Queries local variables and arguments for |frameLevel| (-stack-list-variables).
+    [[nodiscard]] virtual bool requestLocals(int frameLevel, std::string& errorOut) = 0;
+
+    /// Evaluates an expression/variable in |frameLevel| (-data-evaluate-expression).
+    [[nodiscard]] virtual bool evaluateExpression(std::string_view expression,
+                                                  int frameLevel,
+                                                  std::string& errorOut) = 0;
+
     /// Stops the debug session cleanly, terminating any leftover debugger process if needed.
     virtual bool stopSession() = 0;
 

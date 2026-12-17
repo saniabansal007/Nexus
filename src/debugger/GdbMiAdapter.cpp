@@ -70,6 +70,19 @@ void closeFd(int& fd) noexcept {
     }
 }
 
+std::string sanitizeVariableValue(std::string_view raw, bool& unavailableOut, bool& truncatedOut) {
+    constexpr std::size_t kMaxValueChars = 256;
+    unavailableOut = raw.empty() ||
+                     raw.find("<optimized out>") != std::string_view::npos ||
+                     raw.find("<unavailable>") != std::string_view::npos ||
+                     raw.find("Cannot access memory") != std::string_view::npos;
+    truncatedOut = raw.size() > kMaxValueChars;
+    if (truncatedOut) {
+        return std::string(raw.substr(0, kMaxValueChars)) + " ... (truncated)";
+    }
+    return std::string(raw);
+}
+
 } // namespace
 
 GdbMiAdapter::~GdbMiAdapter() {
@@ -186,11 +199,25 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
     closeFd(stdoutPipe[1]);
     closeFd(stderrPipe[1]);
 
+    std::string inferiorTtyPath;
+    int ptyMaster = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (ptyMaster >= 0) {
+        char ptsBuf[128]{};
+        if (::grantpt(ptyMaster) == 0 && ::unlockpt(ptyMaster) == 0 &&
+            ::ptsname_r(ptyMaster, ptsBuf, sizeof(ptsBuf)) == 0) {
+            inferiorTtyPath = ptsBuf;
+            (void)setNonBlocking(ptyMaster);
+        } else {
+            closeFd(ptyMaster);
+        }
+    }
+
     {
         std::lock_guard<std::mutex> writeLock(writeMutex_);
         stdinWriteFd_ = stdinPipe[1];
         stdoutReadFd_ = stdoutPipe[0];
         stderrReadFd_ = stderrPipe[0];
+        inferiorPtyMasterFd_ = ptyMaster;
         wakeupPipe_[0] = wakePipe[0];
         wakeupPipe_[1] = wakePipe[1];
         (void)setNonBlocking(stdoutReadFd_);
@@ -215,6 +242,14 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
     readerThread_ = std::jthread([this, timeout = config.stopTimeout](std::stop_token st) {
         readerLoop(st, timeout);
     });
+
+    if (!inferiorTtyPath.empty()) {
+        std::uint64_t tok = 0;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        (void)sendCommandLocked(PendingKind::SetInferiorTty,
+                                "-inferior-tty-set " + GdbMiParser::quoteCString(inferiorTtyPath),
+                                tok, errorOut);
+    }
 
     if (!loadSymbols(config.executablePath, errorOut)) {
         stopSession();
@@ -385,6 +420,66 @@ bool GdbMiAdapter::removeBreakpoint(const std::string& filePath, std::uint32_t l
     return true;
 }
 
+bool GdbMiAdapter::requestCallStack(std::string& errorOut) {
+    return sendExecutionControlCommand(PendingKind::StackListFrames, "-stack-list-frames",
+                                       DebuggerState::Paused, "query call stack", errorOut);
+}
+
+bool GdbMiAdapter::requestLocals(int frameLevel, std::string& errorOut) {
+    errorOut.clear();
+    if (!isActive()) {
+        errorOut = "Cannot query locals: no active debug session.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (state_ != DebuggerState::Paused) {
+        errorOut = std::string("Cannot query locals while debugger is in state ") +
+                   toString(state_) + ".";
+        return false;
+    }
+    std::uint64_t tok = 0;
+    if (frameLevel >= 0) {
+        if (!sendCommandLocked(PendingKind::StackSelectFrame,
+                               "-stack-select-frame " + std::to_string(frameLevel),
+                               tok, errorOut)) {
+            return false;
+        }
+    }
+    return sendCommandLocked(PendingKind::StackListVariables,
+                             "-stack-list-variables --all-values", tok, errorOut);
+}
+
+bool GdbMiAdapter::evaluateExpression(std::string_view expression, int frameLevel,
+                                        std::string& errorOut) {
+    errorOut.clear();
+    if (!isActive()) {
+        errorOut = "Cannot evaluate expression: no active debug session.";
+        return false;
+    }
+    if (expression.empty()) {
+        errorOut = "Expression is empty.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (state_ != DebuggerState::Paused) {
+        errorOut = std::string("Cannot evaluate expression while debugger is in state ") +
+                   toString(state_) + ".";
+        return false;
+    }
+    std::uint64_t tok = 0;
+    if (frameLevel >= 0) {
+        if (!sendCommandLocked(PendingKind::StackSelectFrame,
+                               "-stack-select-frame " + std::to_string(frameLevel),
+                               tok, errorOut)) {
+            return false;
+        }
+    }
+    const std::string cmd =
+        "-data-evaluate-expression " + GdbMiParser::quoteCString(expression);
+    return sendCommandLocked(PendingKind::EvalExpression, cmd, tok, errorOut, {}, -1,
+                             std::string(expression));
+}
+
 bool GdbMiAdapter::stopSession() {
     if (!active_.load() && !readerThread_.joinable()) {
         return true;
@@ -439,9 +534,11 @@ bool GdbMiAdapter::isActive() const noexcept {
 
 bool GdbMiAdapter::sendCommandLocked(PendingKind kind, std::string_view commandBody,
                                      std::uint64_t& tokenOut, std::string& errorOut,
-                                     BreakpointSpec breakpoint, int gdbId) {
+                                     BreakpointSpec breakpoint, int gdbId,
+                                     std::string expression) {
     tokenOut = nextToken_++;
-    pendingCommands_[tokenOut] = PendingCommand{kind, std::move(breakpoint), gdbId};
+    pendingCommands_[tokenOut] =
+        PendingCommand{kind, std::move(breakpoint), gdbId, std::move(expression)};
     const std::string line = std::to_string(tokenOut) + std::string(commandBody) + "\n";
     if (!writeAllLocked(line, errorOut)) {
         pendingCommands_.erase(tokenOut);
@@ -472,19 +569,30 @@ bool GdbMiAdapter::writeAllLocked(std::string_view data, std::string& errorOut) 
 }
 
 void GdbMiAdapter::readerLoop(std::stop_token stopToken, std::chrono::milliseconds stopTimeout) {
-    std::string stdoutBuf;
-    std::string stderrBuf;
+    GdbMiLineBuffer stdoutBuffer;
+    GdbMiLineBuffer stderrBuffer;
     bool stdoutOpen = true;
     bool stderrOpen = true;
+    bool ttyOpen = true;
+    std::optional<std::chrono::steady_clock::time_point> stopDeadline;
 
     while (!stopToken.stop_requested() && (stdoutOpen || stderrOpen)) {
+        if (stopRequested_.load() && !stopDeadline.has_value()) {
+            stopDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        }
+        if (stopDeadline.has_value() && std::chrono::steady_clock::now() >= *stopDeadline) {
+            break;
+        }
+
         int outFd = -1;
         int errFd = -1;
+        int ttyFd = -1;
         int wakeFd = -1;
         {
             std::lock_guard<std::mutex> lock(writeMutex_);
             outFd = stdoutOpen ? stdoutReadFd_ : -1;
             errFd = stderrOpen ? stderrReadFd_ : -1;
+            ttyFd = ttyOpen ? inferiorPtyMasterFd_ : -1;
             wakeFd = wakeupPipe_[0];
         }
 
@@ -495,6 +603,9 @@ void GdbMiAdapter::readerLoop(std::stop_token stopToken, std::chrono::millisecon
         if (errFd >= 0) {
             fds.push_back(pollfd{errFd, POLLIN, 0});
         }
+        if (ttyFd >= 0) {
+            fds.push_back(pollfd{ttyFd, POLLIN, 0});
+        }
         if (wakeFd >= 0) {
             fds.push_back(pollfd{wakeFd, POLLIN, 0});
         }
@@ -502,7 +613,7 @@ void GdbMiAdapter::readerLoop(std::stop_token stopToken, std::chrono::millisecon
             break;
         }
 
-        const int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 200);
+        const int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 100);
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
@@ -524,11 +635,17 @@ void GdbMiAdapter::readerLoop(std::stop_token stopToken, std::chrono::millisecon
                 while (true) {
                     const ssize_t n = ::read(outFd, buf, sizeof(buf));
                     if (n > 0) {
-                        stdoutBuf.append(buf, static_cast<std::size_t>(n));
-                        std::size_t pos = 0;
-                        while ((pos = stdoutBuf.find('\n')) != std::string::npos) {
-                            std::string line = stdoutBuf.substr(0, pos);
-                            stdoutBuf.erase(0, pos + 1);
+                        stdoutBuffer.append(std::string_view(buf, static_cast<std::size_t>(n)));
+                        const auto lines = stdoutBuffer.takeCompleteLines();
+                        DebuggerCallbacks cb;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            cb = callbacks_;
+                        }
+                        for (const auto& line : lines) {
+                            if (cb.onOutput) {
+                                cb.onOutput("gdb-stdout", line);
+                            }
                             handleStdoutLine(line);
                         }
                     } else if (n == 0) {
@@ -549,18 +666,16 @@ void GdbMiAdapter::readerLoop(std::stop_token stopToken, std::chrono::millisecon
                 while (true) {
                     const ssize_t n = ::read(errFd, buf, sizeof(buf));
                     if (n > 0) {
-                        stderrBuf.append(buf, static_cast<std::size_t>(n));
-                        std::size_t pos = 0;
-                        while ((pos = stderrBuf.find('\n')) != std::string::npos) {
-                            std::string line = stderrBuf.substr(0, pos);
-                            stderrBuf.erase(0, pos + 1);
-                            DebuggerCallbacks cb;
-                            {
-                                std::lock_guard<std::mutex> lock(stateMutex_);
-                                cb = callbacks_;
-                            }
-                            if (cb.onOutput) {
-                                cb.onOutput("stderr", line);
+                        stderrBuffer.append(std::string_view(buf, static_cast<std::size_t>(n)));
+                        const auto lines = stderrBuffer.takeCompleteLines();
+                        DebuggerCallbacks cb;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            cb = callbacks_;
+                        }
+                        if (cb.onOutput) {
+                            for (const auto& line : lines) {
+                                cb.onOutput("gdb-stderr", line);
                             }
                         }
                     } else if (n == 0) {
@@ -577,17 +692,48 @@ void GdbMiAdapter::readerLoop(std::stop_token stopToken, std::chrono::millisecon
                         break;
                     }
                 }
+            } else if (pfd.fd == ttyFd) {
+                while (true) {
+                    const ssize_t n = ::read(ttyFd, buf, sizeof(buf));
+                    if (n > 0) {
+                        DebuggerCallbacks cb;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            cb = callbacks_;
+                        }
+                        if (cb.onOutput) {
+                            cb.onOutput("target",
+                                        std::string_view(buf, static_cast<std::size_t>(n)));
+                        }
+                    } else if (n == 0) {
+                        ttyOpen = false;
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break;
+                        }
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        ttyOpen = false;
+                        break;
+                    }
+                }
             }
-        }
-
-        if (stopRequested_.load()) {
-            // Give GDB a brief window to flush -gdb-exit ^exit before breaking if still open.
-            break;
         }
     }
 
-    if (!stdoutBuf.empty()) {
-        handleStdoutLine(stdoutBuf);
+    // Do NOT pass incomplete non-newline-terminated fragments (e.g. a split token) to the parser;
+    // log any trailing incomplete bytes only as raw diagnostics if present.
+    if (!stdoutBuffer.pendingData().empty()) {
+        DebuggerCallbacks cb;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cb = callbacks_;
+        }
+        if (cb.onOutput) {
+            cb.onOutput("gdb-stdout-incomplete", stdoutBuffer.pendingData());
+        }
     }
 
     int exitCode = 0;
@@ -721,18 +867,91 @@ void GdbMiAdapter::handleMiRecord(const MiRecord& record) {
                 if (cb.onBreakpointUpdated) {
                     cb.onBreakpointUpdated(info);
                 }
+            } else if (pendingKind == PendingKind::StackListFrames) {
+                std::vector<StackFrame> frames;
+                if (const MiValue* stackVal = record.findResult("stack")) {
+                    for (const MiValue& item : stackVal->listItems) {
+                        const MiValue* frameTuple = item.findField("frame");
+                        if (!frameTuple && item.kind == MiValue::Kind::Tuple) {
+                            frameTuple = &item;
+                        }
+                        if (!frameTuple) {
+                            continue;
+                        }
+                        StackFrame sf;
+                        if (const auto lvlStr = frameTuple->getStringField("level")) {
+                            sf.level = std::atoi(lvlStr->c_str());
+                        }
+                        sf.function = frameTuple->getStringField("func").value_or("<unknown>");
+                        sf.file = frameTuple->getStringField("fullname")
+                                      .value_or(frameTuple->getStringField("file").value_or(""));
+                        if (const auto lineStr = frameTuple->getStringField("line")) {
+                            sf.line = static_cast<std::uint32_t>(std::atoi(lineStr->c_str()));
+                        }
+                        sf.address = frameTuple->getStringField("addr").value_or("");
+                        frames.push_back(std::move(sf));
+                    }
+                }
+                if (cb.onCallStackUpdated) {
+                    cb.onCallStackUpdated(frames);
+                }
+            } else if (pendingKind == PendingKind::StackListVariables) {
+                std::vector<VariableEntry> locals;
+                if (const MiValue* varsVal = record.findResult("variables")) {
+                    for (const MiValue& item : varsVal->listItems) {
+                        VariableEntry entry;
+                        entry.name = item.getStringField("name").value_or("");
+                        entry.type = item.getStringField("type").value_or("");
+                        const std::string rawVal = item.getStringField("value").value_or("");
+                        entry.value =
+                            sanitizeVariableValue(rawVal, entry.unavailable, entry.truncated);
+                        if (!entry.name.empty()) {
+                            locals.push_back(std::move(entry));
+                        }
+                    }
+                }
+                if (cb.onLocalsUpdated) {
+                    cb.onLocalsUpdated(locals);
+                }
+            } else if (pendingKind == PendingKind::EvalExpression && pendingCmd) {
+                const std::string rawVal = record.getStringResult("value").value_or("");
+                VariableEntry entry;
+                entry.name = pendingCmd->expression;
+                entry.value = sanitizeVariableValue(rawVal, entry.unavailable, entry.truncated);
+                if (cb.onExpressionEvaluated) {
+                    cb.onExpressionEvaluated(pendingCmd->expression, entry);
+                }
             }
         } else if (record.recordClass == "running") {
             setState(DebuggerState::Running);
             if (cb.onLocationChanged) {
                 cb.onLocationChanged(DebugFrameLocation{});
             }
+            if (cb.onCallStackUpdated) {
+                cb.onCallStackUpdated({});
+            }
+            if (cb.onLocalsUpdated) {
+                cb.onLocalsUpdated({});
+            }
         } else if (record.recordClass == "exit") {
             stopRequested_.store(true);
             setState(DebuggerState::Stopping);
         } else if (record.recordClass == "error") {
+            if (pendingKind == PendingKind::SetInferiorTty) {
+                return;
+            }
             const std::string msg = record.getStringResult("msg").value_or("Unknown GDB/MI error.");
             const std::string code = record.getStringResult("code").value_or("");
+            if (pendingKind == PendingKind::EvalExpression && pendingCmd) {
+                VariableEntry entry;
+                entry.name = pendingCmd->expression;
+                entry.value = msg;
+                entry.unavailable = true;
+                if (cb.onExpressionEvaluated) {
+                    cb.onExpressionEvaluated(pendingCmd->expression, entry);
+                }
+                return;
+            }
             if (pendingKind == PendingKind::LoadSymbols) {
                 setState(DebuggerState::Error);
             } else if (pendingKind == PendingKind::BreakInsert && pendingCmd) {
@@ -756,12 +975,24 @@ void GdbMiAdapter::handleMiRecord(const MiRecord& record) {
             if (cb.onLocationChanged) {
                 cb.onLocationChanged(DebugFrameLocation{});
             }
+            if (cb.onCallStackUpdated) {
+                cb.onCallStackUpdated({});
+            }
+            if (cb.onLocalsUpdated) {
+                cb.onLocalsUpdated({});
+            }
         } else if (record.recordClass == "stopped") {
             const auto reason = record.getStringResult("reason");
             if (reason && (*reason == "exited-normally" || *reason == "exited" ||
                            *reason == "exited-signalled")) {
                 if (cb.onLocationChanged) {
                     cb.onLocationChanged(DebugFrameLocation{});
+                }
+                if (cb.onCallStackUpdated) {
+                    cb.onCallStackUpdated({});
+                }
+                if (cb.onLocalsUpdated) {
+                    cb.onLocalsUpdated({});
                 }
                 int exitCode = 0;
                 if (const auto codeStr = record.getStringResult("exit-code")) {
@@ -802,6 +1033,15 @@ void GdbMiAdapter::handleMiRecord(const MiRecord& record) {
                     }
                 }
                 setState(DebuggerState::Paused);
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    std::uint64_t tok = 0;
+                    std::string ignoredErr;
+                    (void)sendCommandLocked(PendingKind::StackListFrames,
+                                            "-stack-list-frames", tok, ignoredErr);
+                    (void)sendCommandLocked(PendingKind::StackListVariables,
+                                            "-stack-list-variables --all-values", tok, ignoredErr);
+                }
             }
         }
     }
@@ -829,6 +1069,7 @@ void GdbMiAdapter::closePipeFds() noexcept {
     closeFd(stdinWriteFd_);
     closeFd(stdoutReadFd_);
     closeFd(stderrReadFd_);
+    closeFd(inferiorPtyMasterFd_);
     closeFd(wakeupPipe_[0]);
     closeFd(wakeupPipe_[1]);
 }

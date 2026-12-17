@@ -46,6 +46,24 @@ struct DebugFrameLocation {
     std::string address;
 };
 
+/// Single call stack frame returned by GDB/MI (-stack-list-frames).
+struct StackFrame {
+    int level{0};
+    std::string function;
+    std::string file;
+    std::uint32_t line{0};
+    std::string address;
+};
+
+/// Local variable or evaluated expression value returned by GDB/MI.
+struct VariableEntry {
+    std::string name;
+    std::string type;
+    std::string value;
+    bool unavailable{false};
+    bool truncated{false};
+};
+
 /// High-level lifecycle states of an asynchronous debugger session.
 enum class DebuggerState {
     Idle,
@@ -126,6 +144,10 @@ struct DebuggerCallbacks {
     std::function<void(const DebuggerError& error)> onError;
     std::function<void(const BreakpointInfo& breakpoint)> onBreakpointUpdated;
     std::function<void(const DebugFrameLocation& location)> onLocationChanged;
+    std::function<void(const std::vector<StackFrame>& frames)> onCallStackUpdated;
+    std::function<void(const std::vector<VariableEntry>& locals)> onLocalsUpdated;
+    std::function<void(const std::string& expression, const VariableEntry& result)>
+        onExpressionEvaluated;
     std::function<void(const std::string& reason, int exitCode)> onTargetTerminated;
     std::function<void(int exitCode, int termSignal)> onSessionEnded;
 };

@@ -1,5 +1,7 @@
+#include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
 
 int main() {
     std::cout << "=thread-group-added,id=\"i1\"\n"
@@ -50,6 +52,11 @@ int main() {
                       << "*stopped,reason=\"breakpoint-hit\",disp=\"keep\",bkptno=\"1\",frame={addr=\"0x401122\",func=\"main\",file=\"main.cpp\",line=\"5\"},thread-id=\"1\",stopped-threads=\"all\"\n"
                       << "(gdb)\n"
                       << std::flush;
+        } else if (cmd == "-split-chunk-test") {
+            std::cerr << "mock gdb stderr diagnostic\n" << std::flush;
+            std::cout << token << std::flush;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            std::cout << "^done,chunk=\"reassembled\"\n(gdb)\n" << std::flush;
         } else if (cmd == "-bad-command") {
             std::cout << token << "^error,msg=\"Undefined MI command: bad-command\"\n"
                       << "(gdb)\n"

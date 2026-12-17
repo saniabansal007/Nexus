@@ -401,4 +401,37 @@ std::string GdbMiParser::quoteCString(std::string_view text) {
     return quoted;
 }
 
+void GdbMiLineBuffer::append(std::string_view chunk) {
+    buffer_.append(chunk);
+}
+
+std::vector<std::string> GdbMiLineBuffer::takeCompleteLines() {
+    std::vector<std::string> lines;
+    std::size_t searchFrom = 0;
+    while (true) {
+        const std::size_t nl = buffer_.find('\n', searchFrom);
+        if (nl == std::string::npos) {
+            break;
+        }
+        std::size_t lineEnd = nl;
+        if (lineEnd > searchFrom && buffer_[lineEnd - 1] == '\r') {
+            --lineEnd;
+        }
+        lines.emplace_back(buffer_.data() + searchFrom, lineEnd - searchFrom);
+        searchFrom = nl + 1;
+    }
+    if (searchFrom > 0) {
+        buffer_.erase(0, searchFrom);
+    }
+    return lines;
+}
+
+std::string_view GdbMiLineBuffer::pendingData() const noexcept {
+    return buffer_;
+}
+
+void GdbMiLineBuffer::clear() noexcept {
+    buffer_.clear();
+}
+
 } // namespace forge::debugger
