@@ -110,19 +110,82 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
 
     std::error_code ec;
     const std::filesystem::path exePath(config.executablePath);
-    if (!std::filesystem::is_regular_file(exePath, ec)) {
-        errorOut = "Target executable does not exist: " + config.executablePath;
-        return false;
+    std::string resolvedWorker;
+    std::filesystem::path canonicalWsRoot;
+    std::string sandboxExecPath = config.executablePath;
+    std::string relWorkDir = ".";
+
+    if (config.useSandbox) {
+        if (config.workerExecutable.empty()) {
+            errorOut = "Sandboxed debugger worker executable is required.";
+            return false;
+        }
+        resolvedWorker = resolveExecutableInPath(config.workerExecutable);
+        if (resolvedWorker.empty()) {
+            errorOut = "Sandboxed debugger worker not found or not executable: " +
+                       config.workerExecutable;
+            return false;
+        }
+        if (config.workspaceRoot.empty() ||
+            !std::filesystem::is_directory(config.workspaceRoot, ec)) {
+            errorOut = "Valid workspaceRoot is required for sandboxed debugging.";
+            return false;
+        }
+        canonicalWsRoot = std::filesystem::weakly_canonical(config.workspaceRoot, ec);
+        if (ec || !std::filesystem::is_directory(canonicalWsRoot, ec)) {
+            errorOut = "Failed to resolve workspaceRoot: " + config.workspaceRoot;
+            return false;
+        }
+
+        if (config.executablePath.rfind("/workspace/", 0) == 0) {
+            sandboxExecPath = config.executablePath;
+        } else {
+            const auto canonicalExe = std::filesystem::weakly_canonical(exePath, ec);
+            if (ec || !std::filesystem::is_regular_file(canonicalExe, ec)) {
+                errorOut = "Target executable does not exist: " + config.executablePath;
+                return false;
+            }
+            const auto relExe = std::filesystem::relative(canonicalExe, canonicalWsRoot, ec);
+            if (ec || relExe.empty() || relExe.string().rfind("..", 0) == 0) {
+                errorOut = "Target executable must reside inside workspaceRoot for sandboxed debugging.";
+                return false;
+            }
+            sandboxExecPath = (std::filesystem::path("/workspace") / relExe).string();
+        }
+
+        if (!config.workingDirectory.empty()) {
+            const auto canonicalCwd =
+                std::filesystem::weakly_canonical(config.workingDirectory, ec);
+            if (ec || !std::filesystem::is_directory(canonicalCwd, ec)) {
+                errorOut = "Working directory does not exist: " + config.workingDirectory;
+                return false;
+            }
+            const auto relCwd = std::filesystem::relative(canonicalCwd, canonicalWsRoot, ec);
+            if (ec || relCwd.string().rfind("..", 0) == 0) {
+                errorOut = "Working directory must reside inside workspaceRoot.";
+                return false;
+            }
+            relWorkDir = relCwd.empty() ? "." : relCwd.string();
+        }
+    } else {
+        if (!std::filesystem::is_regular_file(exePath, ec)) {
+            errorOut = "Target executable does not exist: " + config.executablePath;
+            return false;
+        }
     }
 
-    const std::string resolvedGdb = resolveExecutableInPath(config.gdbPath);
+    const std::string resolvedGdb = config.useSandbox
+                                        ? config.gdbPath
+                                        : resolveExecutableInPath(config.gdbPath);
     if (resolvedGdb.empty()) {
         errorOut = "GDB binary not found or not executable: " + config.gdbPath;
         return false;
     }
 
     std::filesystem::path workDir;
-    if (!config.workingDirectory.empty()) {
+    if (config.useSandbox) {
+        workDir = canonicalWsRoot;
+    } else if (!config.workingDirectory.empty()) {
         workDir = config.workingDirectory;
         if (!std::filesystem::is_directory(workDir, ec)) {
             errorOut = "Working directory does not exist: " + config.workingDirectory;
@@ -187,6 +250,27 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
             (void)::chdir(workDir.c_str());
         }
 
+        if (config.useSandbox) {
+            std::vector<std::string> workerArgs{
+                resolvedWorker,
+                "--workspace", canonicalWsRoot.string(),
+                "--workdir", relWorkDir,
+                "--gdb", resolvedGdb,
+                "--max-mem", std::to_string(config.maxMemoryBytes),
+                "--max-cpu", std::to_string(config.maxCpuSeconds),
+                "--max-fsize", std::to_string(config.maxFileSizeBytes),
+                "--max-nofile", std::to_string(config.maxOpenFiles)
+            };
+            std::vector<char*> argv;
+            argv.reserve(workerArgs.size() + 1);
+            for (auto& arg : workerArgs) {
+                argv.push_back(arg.data());
+            }
+            argv.push_back(nullptr);
+            ::execvp(resolvedWorker.c_str(), argv.data());
+            ::_exit(127);
+        }
+
         std::string arg0 = resolvedGdb;
         std::string arg1 = "--interpreter=mi3";
         std::string arg2 = "--quiet";
@@ -200,15 +284,18 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
     closeFd(stderrPipe[1]);
 
     std::string inferiorTtyPath;
-    int ptyMaster = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (ptyMaster >= 0) {
-        char ptsBuf[128]{};
-        if (::grantpt(ptyMaster) == 0 && ::unlockpt(ptyMaster) == 0 &&
-            ::ptsname_r(ptyMaster, ptsBuf, sizeof(ptsBuf)) == 0) {
-            inferiorTtyPath = ptsBuf;
-            (void)setNonBlocking(ptyMaster);
-        } else {
-            closeFd(ptyMaster);
+    int ptyMaster = -1;
+    if (!config.useSandbox) {
+        ptyMaster = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (ptyMaster >= 0) {
+            char ptsBuf[128]{};
+            if (::grantpt(ptyMaster) == 0 && ::unlockpt(ptyMaster) == 0 &&
+                ::ptsname_r(ptyMaster, ptsBuf, sizeof(ptsBuf)) == 0) {
+                inferiorTtyPath = ptsBuf;
+                (void)setNonBlocking(ptyMaster);
+            } else {
+                closeFd(ptyMaster);
+            }
         }
     }
 
@@ -251,7 +338,7 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
                                 tok, errorOut);
     }
 
-    if (!loadSymbols(config.executablePath, errorOut)) {
+    if (!loadSymbols(sandboxExecPath, errorOut)) {
         stopSession();
         return false;
     }

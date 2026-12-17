@@ -371,7 +371,10 @@ bool CollabSessionManager::validateIncomingMessage(std::string_view rawText,
         type != "CHANGE_ROLE" && type != "PING" && type != "DOC_OPEN" &&
         type != "DOC_SYNC_SV" && type != "DOC_UPDATE" && type != "PRESENCE_UPDATE" &&
         type != "FILE_OP_REQUEST" && type != "ACTIVE_FILE_UPDATE" &&
-        type != "EXEC_START_REQUEST" && type != "EXEC_CANCEL_REQUEST") {
+        type != "EXEC_START_REQUEST" && type != "EXEC_CANCEL_REQUEST" &&
+        type != "DEBUG_START_REQUEST" && type != "DEBUG_STOP_REQUEST" &&
+        type != "DEBUG_TRANSFER_CONTROL" && type != "DEBUG_CONTROL_ACTION" &&
+        type != "DEBUG_BREAKPOINT_OP") {
         errorOut = "Unknown message type: " + type;
         return false;
     }

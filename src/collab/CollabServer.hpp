@@ -1,6 +1,7 @@
 #pragma once
 
 #include "collab/CollabSessionManager.hpp"
+#include "debugger/GdbMiAdapter.hpp"
 #include "execution/IBuildService.hpp"
 #include "execution/IExecutionService.hpp"
 
@@ -68,6 +69,26 @@ private:
         std::string cancelReason;
     };
 
+    struct ActiveSharedDebugSession {
+        std::uint64_t sessionId{0};
+        std::string workspaceId;
+        std::string hostUserId;
+        std::string controllerUserId;
+        std::string controllerName;
+        std::string sourcePath;
+        std::filesystem::path wsRoot;
+        std::filesystem::path tempExePath;
+        std::unique_ptr<forge::debugger::GdbMiAdapter> adapter;
+        std::string state{"Building"};
+        std::string currentFile;
+        std::uint32_t currentLine{0};
+        std::string currentFunction;
+        std::string summary;
+        std::vector<SharedDebugFrame> stack;
+        std::vector<SharedDebugVar> locals;
+        bool initialRunIssued{false};
+    };
+
     void handleExecStartRequest(const ClientConnection& conn, QWebSocket* socket,
                                 const nlohmann::json& payload);
     void handleExecCancelRequest(const ClientConnection& conn, QWebSocket* socket);
@@ -81,6 +102,19 @@ private:
                                      bool cancelled,
                                      const std::string& summary);
 
+    void handleDebugStartRequest(const ClientConnection& conn, QWebSocket* socket,
+                                 const nlohmann::json& payload);
+    void handleDebugStopRequest(const ClientConnection& conn, QWebSocket* socket);
+    void handleDebugTransferControl(const ClientConnection& conn, QWebSocket* socket,
+                                    const nlohmann::json& payload);
+    void handleDebugControlAction(const ClientConnection& conn, QWebSocket* socket,
+                                  const nlohmann::json& payload);
+    void handleDebugBreakpointOp(const ClientConnection& conn, QWebSocket* socket,
+                                 const nlohmann::json& payload);
+    void stopDebugSessionForWorkspace(const std::string& workspaceId, const std::string& reason);
+    void broadcastSharedDebugState(const ActiveSharedDebugSession& session);
+    [[nodiscard]] nlohmann::json serializeDebugState(const ActiveSharedDebugSession& session) const;
+
     void sendJson(QWebSocket* socket, const nlohmann::json& payload);
     void sendError(QWebSocket* socket, const std::string& code, const std::string& message);
     void broadcastToWorkspace(const std::string& workspaceId,
@@ -92,7 +126,9 @@ private:
     std::unique_ptr<forge::execution::IBuildService> buildService_;
     std::unique_ptr<forge::execution::IExecutionService> executionService_;
     forge::execution::JobId nextExecJobId_{1};
+    std::uint64_t nextDebugSessionId_{1};
     std::unordered_map<std::string, ActiveSharedJob> activeSharedJobs_;
+    std::unordered_map<std::string, ActiveSharedDebugSession> activeDebugSessions_;
     std::unordered_map<QWebSocket*, ClientConnection> clients_;
     std::unordered_map<std::string, CursorPresence> presences_;
 };

@@ -46,6 +46,8 @@ const char* toString(CollabAction action) noexcept {
         return "manage_roles";
     case CollabAction::ExecuteCode:
         return "execute_code";
+    case CollabAction::DebugCode:
+        return "debug_code";
     }
     return "unknown";
 }
@@ -69,6 +71,9 @@ std::optional<CollabAction> parseAction(std::string_view text) noexcept {
     if (text == "execute_code") {
         return CollabAction::ExecuteCode;
     }
+    if (text == "debug_code") {
+        return CollabAction::DebugCode;
+    }
     return std::nullopt;
 }
 
@@ -84,7 +89,8 @@ bool isAllowed(ParticipantRole role, CollabAction action) noexcept {
         return action == CollabAction::ReadWorkspace ||
                action == CollabAction::EditDocument ||
                action == CollabAction::ManageFiles ||
-               action == CollabAction::ExecuteCode;
+               action == CollabAction::ExecuteCode ||
+               action == CollabAction::DebugCode;
     case ParticipantRole::Host:
         return true;
     }

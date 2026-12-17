@@ -86,6 +86,15 @@ struct DebugSessionConfig {
     std::vector<std::string> programArgs;
     std::vector<BreakpointSpec> initialBreakpoints;
     std::chrono::milliseconds stopTimeout{3000};
+
+    // Sandbox configuration (mandatory for collaborative debugging).
+    bool useSandbox{false};
+    std::string workerExecutable;
+    std::string workspaceRoot;
+    std::uint64_t maxMemoryBytes{1024ULL * 1024ULL * 1024ULL};
+    std::uint64_t maxCpuSeconds{30};
+    std::uint64_t maxFileSizeBytes{16ULL * 1024ULL * 1024ULL};
+    std::uint32_t maxOpenFiles{128};
 };
 
 /// Structured debugger error reported asynchronously or synchronously.

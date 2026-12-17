@@ -2,6 +2,7 @@
 #include "collab/CollabServer.hpp"
 #include "collab/CollabSessionManager.hpp"
 #include "collab/CrdtDocument.hpp"
+#include "execution/GccClangBuildService.hpp"
 
 #include <QTemporaryDir>
 #include <QWebSocket>
@@ -38,6 +39,8 @@ private slots:
     void sharedExecutionEnforcesPermissionsOnServer();
     void sharedExecutionStreamsOutputAndReportsExitStatus();
     void sharedExecutionTimeoutAndInitiatorDisconnect();
+    void sharedDebugEnforcesPermissionsAndFailClosedSandbox();
+    void sharedDebugRunsSandboxedTransfersControlAndHandlesDisconnect();
 };
 
 void ForgeCollabTest::createsWorkspaceIssuesExpiringTokensAndRejoinsWithStableIds() {
@@ -874,6 +877,264 @@ void ForgeCollabTest::sharedExecutionTimeoutAndInitiatorDisconnect() {
     QVERIFY(QTest::qWaitFor([&]() { return viewerFinished.has_value(); }, 10000));
     QCOMPARE(viewerFinished->state, std::string("CANCELLED"));
     QVERIFY(viewerFinished->cancelled);
+}
+
+void ForgeCollabTest::sharedDebugEnforcesPermissionsAndFailClosedSandbox() {
+    // 1. Server-side CollabAction::DebugCode RBAC
+    QVERIFY(isAllowed(ParticipantRole::Host, CollabAction::DebugCode));
+    QVERIFY(isAllowed(ParticipantRole::Executor, CollabAction::DebugCode));
+    QVERIFY(!isAllowed(ParticipantRole::Editor, CollabAction::DebugCode));
+    QVERIFY(!isAllowed(ParticipantRole::Viewer, CollabAction::DebugCode));
+
+    // 2. Validate incoming message allowlist rejects raw GDB commands
+    nlohmann::json parsed;
+    std::string valErr;
+    QVERIFY(!CollabSessionManager::validateIncomingMessage(
+        R"({"type":"DEBUG_RAW_COMMAND","cmd":"shell id"})", parsed, valErr));
+
+    // 3. Fail-closed sandbox: missing worker must never fall back to host GDB
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto srcFile = std::filesystem::path(tmp.path().toStdString()) / "dbg_perm.cpp";
+    {
+        std::ofstream out(srcFile);
+        out << "int main() { return 0; }\n";
+    }
+
+    forge::debugger::GdbMiAdapter failAdapter;
+    forge::debugger::DebugSessionConfig failCfg;
+    failCfg.useSandbox = true;
+    failCfg.workerExecutable = "/nonexistent/forge-debugd";
+    failCfg.workspaceRoot = tmp.path().toStdString();
+    failCfg.executablePath = srcFile.string();
+    std::string failErr;
+    QVERIFY(!failAdapter.startSession(failCfg, {}, failErr));
+    QVERIFY(!failErr.empty());
+
+    // 4. WebSocket permission enforcement: Viewer, Editor, and Executor cannot start debug;
+    //    only Host can start.
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+    const auto ws = server.sessionManager().createWorkspace("Debug RBAC", "Host");
+    server.sessionManager().setWorkspaceRoot(ws.workspaceId, tmp.path().toStdString());
+
+    const auto viewerInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Viewer, std::chrono::seconds(300));
+    const auto execInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Executor, std::chrono::seconds(300));
+
+    CollabClient viewer;
+    CollabClient executor;
+    viewer.setAutoReconnect(false);
+    executor.setAutoReconnect(false);
+
+    QString viewerErr;
+    QString execErr;
+    connect(&viewer, &CollabClient::errorReceived, &viewer,
+            [&](const QString& code, const QString&) { viewerErr = code; });
+    connect(&executor, &CollabClient::errorReceived, &executor,
+            [&](const QString& code, const QString&) { execErr = code; });
+
+    viewer.connectAndJoin(server.url(), ws.workspaceId, viewerInv.invitation.token, "ViewUser");
+    executor.connectAndJoin(server.url(), ws.workspaceId, execInv.invitation.token, "ExecUser");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewer.isAuthenticated() && executor.isAuthenticated();
+    }, 5000));
+
+    viewer.startSharedDebug("dbg_perm.cpp");
+    QVERIFY(QTest::qWaitFor([&]() { return viewerErr == QStringLiteral("PERMISSION_DENIED"); }, 3000));
+
+    executor.startSharedDebug("dbg_perm.cpp");
+    QVERIFY(QTest::qWaitFor([&]() { return execErr == QStringLiteral("PERMISSION_DENIED"); }, 3000));
+
+    // 5. Sandboxed forge-debugd scrubs host environment and blocks host files outside /workspace
+    qputenv("FORGE_DEBUG_SECRET", "top_secret_host_env");
+    const auto secSrc = std::filesystem::path(tmp.path().toStdString()) / "sec_probe.cpp";
+    const auto secBin = std::filesystem::path(tmp.path().toStdString()) / "sec_probe";
+    {
+        std::ofstream out(secSrc);
+        out << "#include <cstdlib>\n"
+               "#include <fstream>\n"
+               "int main() {\n"
+               "    const bool secretEnvNull = (std::getenv(\"FORGE_DEBUG_SECRET\") == nullptr);\n"
+               "    std::ifstream f(\"/etc/shadow\");\n"
+               "    const bool hostFileBlocked = !f.is_open();\n"
+               "    return (secretEnvNull && hostFileBlocked) ? 0 : 1;\n"
+               "}\n";
+    }
+    forge::execution::GccClangBuildService builder;
+    forge::execution::BuildRequest breq;
+    breq.jobId = 1;
+    breq.workspaceRoot = tmp.path().toStdString();
+    breq.sourceFiles = {secSrc};
+    breq.outputBinary = "sec_probe";
+    breq.cppStandard = "c++20";
+    breq.debugSymbols = true;
+    breq.enableSandbox = true;
+    std::optional<forge::execution::BuildResult> bres;
+    std::string berr;
+    forge::execution::BuildCallbacks bcb;
+    bcb.onCompleted = [&](const forge::execution::BuildResult& r) { bres = r; };
+    QVERIFY(builder.startBuild(breq, bcb, berr));
+    QVERIFY(QTest::qWaitFor([&]() { return bres.has_value(); }, 10000));
+    QVERIFY(bres->metadata.finalState == forge::execution::JobState::Completed);
+
+    forge::debugger::GdbMiAdapter secAdapter;
+    forge::debugger::DebugSessionConfig secCfg;
+    secCfg.useSandbox = true;
+    secCfg.workerExecutable = FORGE_DEBUGD_PATH;
+    secCfg.workspaceRoot = tmp.path().toStdString();
+    secCfg.executablePath = secBin.string();
+    secCfg.workingDirectory = tmp.path().toStdString();
+    secCfg.initialBreakpoints = {forge::debugger::BreakpointSpec{"/workspace/sec_probe.cpp", 7, true}};
+
+    std::atomic<bool> reachedLine7{false};
+    std::atomic<bool> secretEnvNull{false};
+    std::atomic<bool> hostFileBlocked{false};
+    forge::debugger::DebuggerCallbacks secCbs;
+    secCbs.onStateChanged = [&](forge::debugger::DebuggerState st,
+                                forge::debugger::DebuggerState) {
+        if (st == forge::debugger::DebuggerState::Ready) {
+            std::string rerr;
+            (void)secAdapter.runTarget(rerr);
+        } else if (st == forge::debugger::DebuggerState::Paused) {
+            reachedLine7.store(true);
+            std::string lerr;
+            (void)secAdapter.requestLocals(0, lerr);
+        }
+    };
+    secCbs.onLocalsUpdated = [&](const std::vector<forge::debugger::VariableEntry>& vars) {
+        for (const auto& v : vars) {
+            if (v.name == "secretEnvNull" && v.value.find("true") != std::string::npos) {
+                secretEnvNull.store(true);
+            }
+            if (v.name == "hostFileBlocked" && v.value.find("true") != std::string::npos) {
+                hostFileBlocked.store(true);
+            }
+        }
+    };
+    std::string serr;
+    QVERIFY(secAdapter.startSession(secCfg, std::move(secCbs), serr));
+    QVERIFY(QTest::qWaitFor([&]() {
+        return reachedLine7.load() && secretEnvNull.load() && hostFileBlocked.load();
+    }, 10000));
+    secAdapter.stopSession();
+    qunsetenv("FORGE_DEBUG_SECRET");
+}
+
+void ForgeCollabTest::sharedDebugRunsSandboxedTransfersControlAndHandlesDisconnect() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto srcFile = std::filesystem::path(tmp.path().toStdString()) / "shared_dbg.cpp";
+    {
+        std::ofstream out(srcFile);
+        out << "int main() {\n"
+               "    int x = 10;\n"
+               "    int y = x + 5;\n"
+               "    int z = y * 2;\n"
+               "    return z - 30;\n"
+               "}\n";
+    }
+
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+    const auto ws = server.sessionManager().createWorkspace("Shared Debug", "Host");
+    server.sessionManager().setWorkspaceRoot(ws.workspaceId, tmp.path().toStdString());
+
+    const auto hostInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Host, std::chrono::seconds(300));
+    const auto execInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Executor, std::chrono::seconds(300));
+    const auto viewerInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Viewer, std::chrono::seconds(300));
+
+    CollabClient host;
+    CollabClient executor;
+    CollabClient viewer;
+    host.setAutoReconnect(false);
+    executor.setAutoReconnect(false);
+    viewer.setAutoReconnect(false);
+
+    std::optional<SharedDebugStatus> viewerDebug;
+    std::optional<SharedDebugStatus> hostDebug;
+    QString hostErr;
+    QString execErr;
+    QString viewerErr;
+
+    connect(&host, &CollabClient::sharedDebugStateChanged, &host,
+            [&](const SharedDebugStatus& st) { hostDebug = st; });
+    connect(&viewer, &CollabClient::sharedDebugStateChanged, &viewer,
+            [&](const SharedDebugStatus& st) { viewerDebug = st; });
+    connect(&host, &CollabClient::errorReceived, &host,
+            [&](const QString& code, const QString&) { hostErr = code; });
+    connect(&executor, &CollabClient::errorReceived, &executor,
+            [&](const QString& code, const QString&) { execErr = code; });
+    connect(&viewer, &CollabClient::errorReceived, &viewer,
+            [&](const QString& code, const QString&) { viewerErr = code; });
+
+    host.connectAndJoin(server.url(), ws.workspaceId, hostInv.invitation.token,
+                        "HostUser", ws.ownerUserId);
+    executor.connectAndJoin(server.url(), ws.workspaceId, execInv.invitation.token, "ExecUser");
+    viewer.connectAndJoin(server.url(), ws.workspaceId, viewerInv.invitation.token, "ViewUser");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return host.isAuthenticated() && executor.isAuthenticated() && viewer.isAuthenticated();
+    }, 5000));
+
+    // Host starts shared debug session with breakpoint on line 3
+    host.startSharedDebug("shared_dbg.cpp", {{"shared_dbg.cpp", 3}});
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewerDebug.has_value() && viewerDebug->state == "Paused" &&
+               viewerDebug->currentLine == 3 && !viewerDebug->stack.empty();
+    }, 15000));
+
+    QCOMPARE(viewerDebug->currentFile, std::string("shared_dbg.cpp"));
+    QCOMPARE(viewerDebug->controllerUserId, host.userId());
+
+    // Executor cannot step while Host holds control
+    executor.sendSharedDebugAction("step_over");
+    QVERIFY(QTest::qWaitFor([&]() { return execErr == QStringLiteral("PERMISSION_DENIED"); }, 3000));
+
+    // Disallowed debug action is rejected even for controller
+    host.sendSharedDebugAction("eval_arbitrary");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return hostErr == QStringLiteral("INVALID_DEBUG_ACTION");
+    }, 3000));
+
+    // Transfer control to Viewer must be rejected
+    viewerErr.clear();
+    hostErr.clear();
+    host.transferSharedDebugControl(viewer.userId());
+    QVERIFY(QTest::qWaitFor([&]() { return hostErr == QStringLiteral("PERMISSION_DENIED"); }, 3000));
+
+    // Transfer control to Executor succeeds
+    host.transferSharedDebugControl(executor.userId());
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewerDebug.has_value() && viewerDebug->controllerUserId == executor.userId();
+    }, 5000));
+
+    // Host cannot step while Executor holds control
+    hostErr.clear();
+    host.sendSharedDebugAction("step_over");
+    QVERIFY(QTest::qWaitFor([&]() { return hostErr == QStringLiteral("PERMISSION_DENIED"); }, 3000));
+
+    // Executor steps over to line 4; Viewer observes updated line
+    executor.sendSharedDebugAction("step_over");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewerDebug.has_value() && viewerDebug->state == "Paused" &&
+               viewerDebug->currentLine == 4;
+    }, 10000));
+
+    // Executor disconnects -> control is automatically revoked and returned to Host
+    executor.disconnectFromSession();
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewerDebug.has_value() && viewerDebug->controllerUserId == host.userId();
+    }, 5000));
+
+    // Host disconnects -> debug session stops cleanly without leaving unmanaged process
+    host.disconnectFromSession();
+    QVERIFY(QTest::qWaitFor([&]() {
+        return viewerDebug.has_value() && viewerDebug->state == "Stopped";
+    }, 5000));
 }
 
 QTEST_MAIN(ForgeCollabTest)

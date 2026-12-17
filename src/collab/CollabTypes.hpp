@@ -32,7 +32,8 @@ enum class CollabAction {
     ManageFiles,
     InviteUser,
     ManageRoles,
-    ExecuteCode
+    ExecuteCode,
+    DebugCode
 };
 
 [[nodiscard]] const char* toString(CollabAction action) noexcept;
@@ -110,6 +111,36 @@ struct SharedExecutionStatus {
     bool timedOut{false};
     bool cancelled{false};
     std::string summary;
+};
+
+struct SharedDebugFrame {
+    int level{0};
+    std::string function;
+    std::string file;
+    std::uint32_t line{0};
+};
+
+struct SharedDebugVar {
+    std::string name;
+    std::string type;
+    std::string value;
+    bool unavailable{false};
+    bool truncated{false};
+};
+
+struct SharedDebugStatus {
+    std::uint64_t sessionId{0};
+    std::string workspaceId;
+    std::string controllerUserId;
+    std::string controllerName;
+    std::string sourcePath;
+    std::string state;
+    std::string currentFile;
+    std::uint32_t currentLine{0};
+    std::string currentFunction;
+    std::string summary;
+    std::vector<SharedDebugFrame> stack;
+    std::vector<SharedDebugVar> locals;
 };
 
 struct CollabWorkspace {

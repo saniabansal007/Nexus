@@ -206,6 +206,65 @@ void CollabClient::cancelSharedExecution() {
     }.dump());
 }
 
+void CollabClient::startSharedDebug(
+    const std::string& sourcePath,
+    const std::vector<std::pair<std::string, std::uint32_t>>& breakpoints) {
+    if (!authenticated_) {
+        return;
+    }
+    nlohmann::json bps = nlohmann::json::array();
+    for (const auto& [file, line] : breakpoints) {
+        bps.push_back({{"file", file}, {"line", line}});
+    }
+    sendJson(nlohmann::json{
+        {"type", "DEBUG_START_REQUEST"},
+        {"sourcePath", sourcePath},
+        {"breakpoints", bps}
+    }.dump());
+}
+
+void CollabClient::stopSharedDebug() {
+    if (!authenticated_) {
+        return;
+    }
+    sendJson(nlohmann::json{{"type", "DEBUG_STOP_REQUEST"}}.dump());
+}
+
+void CollabClient::transferSharedDebugControl(const std::string& targetUserId) {
+    if (!authenticated_) {
+        return;
+    }
+    sendJson(nlohmann::json{
+        {"type", "DEBUG_TRANSFER_CONTROL"},
+        {"targetUserId", targetUserId}
+    }.dump());
+}
+
+void CollabClient::sendSharedDebugAction(const std::string& action, int frameLevel) {
+    if (!authenticated_) {
+        return;
+    }
+    sendJson(nlohmann::json{
+        {"type", "DEBUG_CONTROL_ACTION"},
+        {"action", action},
+        {"frameLevel", frameLevel}
+    }.dump());
+}
+
+void CollabClient::sendSharedDebugBreakpoint(const std::string& op,
+                                             const std::string& file,
+                                             std::uint32_t line) {
+    if (!authenticated_) {
+        return;
+    }
+    sendJson(nlohmann::json{
+        {"type", "DEBUG_BREAKPOINT_OP"},
+        {"op", op},
+        {"file", file},
+        {"line", line}
+    }.dump());
+}
+
 bool CollabClient::isAuthenticated() const noexcept {
     return authenticated_;
 }
@@ -493,6 +552,43 @@ void CollabClient::onTextMessageReceived(const QString& message) {
         const QString stream = QString::fromStdString(j.value("stream", std::string{"stdout"}));
         const QString chunk = QString::fromStdString(j.value("chunk", std::string{}));
         emit sharedExecutionOutput(jid, stream, chunk);
+        return;
+    }
+
+    if (type == "SHARED_DEBUG_STATE") {
+        SharedDebugStatus st;
+        st.sessionId = j.value("sessionId", std::uint64_t{0});
+        st.workspaceId = j.value("workspaceId", std::string{});
+        st.controllerUserId = j.value("controllerUserId", std::string{});
+        st.controllerName = j.value("controllerName", std::string{});
+        st.sourcePath = j.value("sourcePath", std::string{});
+        st.state = j.value("state", std::string{});
+        st.currentFile = j.value("currentFile", std::string{});
+        st.currentLine = j.value("currentLine", std::uint32_t{0});
+        st.currentFunction = j.value("currentFunction", std::string{});
+        st.summary = j.value("summary", std::string{});
+        if (j.contains("stack") && j["stack"].is_array()) {
+            for (const auto& f : j["stack"]) {
+                st.stack.push_back(SharedDebugFrame{
+                    f.value("level", 0),
+                    f.value("function", std::string{}),
+                    f.value("file", std::string{}),
+                    f.value("line", std::uint32_t{0})
+                });
+            }
+        }
+        if (j.contains("locals") && j["locals"].is_array()) {
+            for (const auto& v : j["locals"]) {
+                st.locals.push_back(SharedDebugVar{
+                    v.value("name", std::string{}),
+                    v.value("type", std::string{}),
+                    v.value("value", std::string{}),
+                    v.value("unavailable", false),
+                    v.value("truncated", false)
+                });
+            }
+        }
+        emit sharedDebugStateChanged(st);
         return;
     }
 

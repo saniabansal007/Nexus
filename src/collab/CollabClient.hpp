@@ -42,6 +42,14 @@ public:
     void sendActiveFile(const std::string& docId);
     void startSharedExecution(const std::string& sourcePath, std::uint32_t timeoutMs = 5000);
     void cancelSharedExecution();
+    void startSharedDebug(const std::string& sourcePath,
+                          const std::vector<std::pair<std::string, std::uint32_t>>& breakpoints = {});
+    void stopSharedDebug();
+    void transferSharedDebugControl(const std::string& targetUserId);
+    void sendSharedDebugAction(const std::string& action, int frameLevel = 0);
+    void sendSharedDebugBreakpoint(const std::string& op,
+                                   const std::string& file,
+                                   std::uint32_t line);
 
     [[nodiscard]] bool isAuthenticated() const noexcept;
     [[nodiscard]] std::string userId() const;
@@ -64,6 +72,7 @@ signals:
     void sharedExecutionStateChanged(const forge::collab::SharedExecutionStatus& status);
     void sharedExecutionOutput(quint64 jobId, const QString& stream, const QString& chunk);
     void sharedExecutionFinished(const forge::collab::SharedExecutionStatus& status);
+    void sharedDebugStateChanged(const forge::collab::SharedDebugStatus& status);
     void peerJoined(const QString& userId, const QString& displayName, const QString& role);
     void peerLeft(const QString& userId, const QString& displayName);
     void reconnecting(int attempt);

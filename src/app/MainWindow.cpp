@@ -211,6 +211,12 @@ MainWindow::MainWindow(QWidget* parent)
                     }
                 }
             });
+    connect(collabClient_.get(), &forge::collab::CollabClient::sharedDebugStateChanged, this,
+            [this](const forge::collab::SharedDebugStatus& status) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->setSharedDebugState(status);
+                }
+            });
 }
 
 bool MainWindow::openWorkspace(const forge::workspace::WorkspaceInfo& workspace) {
@@ -791,6 +797,36 @@ void MainWindow::setupBottomPanelDock() {
             collabClient_->cancelSharedExecution();
         }
     });
+    connect(collabPanelWidget_, &collab::CollabPanelWidget::sharedDebugStartRequested, this,
+            [this]() {
+                if (!collabClient_ || !collabClient_->isAuthenticated()) {
+                    return;
+                }
+                const int idx = editorTabs_->currentIndex();
+                if (idx < 0 || editorAt(idx) == nullptr) {
+                    return;
+                }
+                const std::string docId = relativeDocIdForPath(editorTabs_->tabToolTip(idx));
+                collabClient_->startSharedDebug(docId);
+            });
+    connect(collabPanelWidget_, &collab::CollabPanelWidget::sharedDebugStopRequested, this,
+            [this]() {
+                if (collabClient_ && collabClient_->isAuthenticated()) {
+                    collabClient_->stopSharedDebug();
+                }
+            });
+    connect(collabPanelWidget_, &collab::CollabPanelWidget::sharedDebugActionRequested, this,
+            [this](const QString& action) {
+                if (collabClient_ && collabClient_->isAuthenticated()) {
+                    collabClient_->sendSharedDebugAction(action.toStdString());
+                }
+            });
+    connect(collabPanelWidget_, &collab::CollabPanelWidget::sharedDebugTransferRequested, this,
+            [this](const QString& targetUserId) {
+                if (collabClient_ && collabClient_->isAuthenticated()) {
+                    collabClient_->transferSharedDebugControl(targetUserId.toStdString());
+                }
+            });
 
     if (auto* viewMenu = menuBar()->findChild<QMenu*>(QStringLiteral("ViewMenu"))) {
         viewMenu->addAction(bottomDock_->toggleViewAction());

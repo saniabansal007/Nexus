@@ -6,6 +6,7 @@
 #include <QWidget>
 #include <vector>
 
+class QComboBox;
 class QLabel;
 class QPlainTextEdit;
 class QPushButton;
@@ -30,6 +31,7 @@ public:
                                  bool finished);
     void appendSharedExecutionOutput(const QString& stream, const QString& chunk);
     void clearSharedExecutionOutput();
+    void setSharedDebugState(const forge::collab::SharedDebugStatus& status);
     void clearAll();
 
     [[nodiscard]] int collaboratorCount() const;
@@ -40,10 +42,15 @@ public:
     [[nodiscard]] QString activityLogText() const;
     [[nodiscard]] QString sharedExecStatusText() const;
     [[nodiscard]] QString sharedExecOutputText() const;
+    [[nodiscard]] QString sharedDebugStatusText() const;
 
 signals:
     void sharedRunRequested();
     void sharedCancelRequested();
+    void sharedDebugStartRequested();
+    void sharedDebugStopRequested();
+    void sharedDebugActionRequested(const QString& action);
+    void sharedDebugTransferRequested(const QString& targetUserId);
 
 private:
     void rebuildTable();
@@ -58,6 +65,18 @@ private:
     QPushButton* sharedRunBtn_{nullptr};
     QPushButton* sharedCancelBtn_{nullptr};
     QPlainTextEdit* sharedExecOutputView_{nullptr};
+
+    QLabel* sharedDebugStatusLabel_{nullptr};
+    QPushButton* sharedDebugStartBtn_{nullptr};
+    QPushButton* sharedDebugStopBtn_{nullptr};
+    QPushButton* sharedDebugContinueBtn_{nullptr};
+    QPushButton* sharedDebugPauseBtn_{nullptr};
+    QPushButton* sharedDebugStepOverBtn_{nullptr};
+    QPushButton* sharedDebugStepIntoBtn_{nullptr};
+    QPushButton* sharedDebugStepOutBtn_{nullptr};
+    QComboBox* sharedDebugTransferCombo_{nullptr};
+    QPushButton* sharedDebugTransferBtn_{nullptr};
+    QPlainTextEdit* sharedDebugStateView_{nullptr};
 };
 
 } // namespace forge::app::collab

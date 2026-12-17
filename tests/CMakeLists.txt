@@ -280,6 +280,10 @@ qt_add_executable(forge_collab_tests
     collab_test.cpp
 )
 
+target_compile_definitions(forge_collab_tests PRIVATE
+    FORGE_DEBUGD_PATH="$<TARGET_FILE:forge-debugd>"
+)
+
 target_link_libraries(forge_collab_tests PRIVATE
     Qt6::Test
     forge_collab
