@@ -4,6 +4,7 @@
 #include "app/execution/BuildOutputWidget.hpp"
 #include "app/execution/RunOutputWidget.hpp"
 #include "app/git/GitPanelWidget.hpp"
+#include "collab/CollabServer.hpp"
 
 #include <QProcess>
 #include <QStandardPaths>
@@ -316,6 +317,97 @@ private slots:
                    window.gitPanel()->latestCommitSubject() ==
                        QStringLiteral("return 42 from value");
         }, 5'000));
+    }
+
+    void twoForgeWindowsEditSameFileCollaboratively() {
+        forge::collab::CollabServer server;
+        QVERIFY(server.start(QHostAddress::LocalHost, 0));
+        const auto ws = server.sessionManager().createWorkspace("Two-Window WS", "Alice");
+        const auto inv = server.sessionManager().createInvitation(
+            ws.workspaceId, ws.ownerUserId, forge::collab::ParticipantRole::Editor,
+            std::chrono::seconds(300));
+        QVERIFY(inv.ok);
+
+        QTemporaryDir dirA;
+        QTemporaryDir dirB;
+        QVERIFY(dirA.isValid() && dirB.isValid());
+        const auto fileA = std::filesystem::path(dirA.path().toStdString()) / "shared.cpp";
+        const auto fileB = std::filesystem::path(dirB.path().toStdString()) / "shared.cpp";
+        {
+            std::ofstream outA(fileA);
+            outA << "int shared() {\n    return 1;\n}\n";
+            std::ofstream outB(fileB);
+            outB << "int shared() {\n    return 1;\n}\n";
+        }
+
+        forge::app::MainWindow winA;
+        forge::app::MainWindow winB;
+        QVERIFY(winA.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(dirA.path().toStdString())));
+        QVERIFY(winB.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(dirB.path().toStdString())));
+
+        QVERIFY(winA.openFileInEditor(QString::fromStdString(fileA.string())));
+        winA.joinCollabSession(server.url(), ws.workspaceId, inv.invitation.token, "Alice");
+        QVERIFY(QTest::qWaitFor([&]() { return winA.collabClient()->isAuthenticated(); }, 5'000));
+
+        QVERIFY(winB.openFileInEditor(QString::fromStdString(fileB.string())));
+        winB.joinCollabSession(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+        QVERIFY(QTest::qWaitFor([&]() { return winB.collabClient()->isAuthenticated(); }, 5'000));
+
+        // Edit in winA's editor and verify winB's editor receives the update.
+        winA.currentEditor()->setText(QStringLiteral("// Edited by Alice\nint shared() {\n    return 1;\n}\n"));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return winB.currentEditor()->text().contains(QStringLiteral("// Edited by Alice"));
+        }, 5'000));
+
+        // Edit in winB's editor and verify both FORGE windows converge to identical text.
+        winB.currentEditor()->setText(winB.currentEditor()->text() + QStringLiteral("// Edited by Bob\n"));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return winA.currentEditor()->text() == winB.currentEditor()->text() &&
+                   winA.currentEditor()->text().contains(QStringLiteral("// Edited by Bob"));
+        }, 5'000));
+    }
+
+    void hostAndLeaveCollabSessionFromMainWindow() {
+        QTemporaryDir dirHost;
+        QTemporaryDir dirPeer;
+        QVERIFY(dirHost.isValid() && dirPeer.isValid());
+        const auto fileHost = std::filesystem::path(dirHost.path().toStdString()) / "live.cpp";
+        const auto filePeer = std::filesystem::path(dirPeer.path().toStdString()) / "live.cpp";
+        {
+            std::ofstream outH(fileHost);
+            outH << "int live = 0;\n";
+            std::ofstream outP(filePeer);
+            outP << "int live = 0;\n";
+        }
+
+        forge::app::MainWindow hostWin;
+        QVERIFY(hostWin.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(dirHost.path().toStdString())));
+        QVERIFY(hostWin.openFileInEditor(QString::fromStdString(fileHost.string())));
+        hostWin.onHostCollabSessionRequested(false);
+        QVERIFY(QTest::qWaitFor([&]() {
+            return hostWin.collabServer()->isListening() &&
+                   hostWin.collabClient()->isAuthenticated() &&
+                   !hostWin.hostedEditorInviteToken().isEmpty();
+        }, 5'000));
+
+        forge::app::MainWindow peerWin;
+        QVERIFY(peerWin.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(dirPeer.path().toStdString())));
+        QVERIFY(peerWin.openFileInEditor(QString::fromStdString(filePeer.string())));
+        peerWin.joinCollabSession(
+            hostWin.collabServer()->url(),
+            hostWin.hostedWorkspaceId().toStdString(),
+            hostWin.hostedEditorInviteToken().toStdString(),
+            "Peer");
+        QVERIFY(QTest::qWaitFor([&]() { return peerWin.collabClient()->isAuthenticated(); }, 5'000));
+
+        hostWin.currentEditor()->setText(QStringLiteral("int live = 99;\n"));
+        QVERIFY(QTest::qWaitFor([&]() {
+            return peerWin.currentEditor()->text() == QStringLiteral("int live = 99;\n");
+        }, 5'000));
+
+        hostWin.onLeaveCollabSessionRequested();
+        QVERIFY(!hostWin.collabServer()->isListening());
+        QVERIFY(!hostWin.collabClient()->isAuthenticated());
     }
 };
 

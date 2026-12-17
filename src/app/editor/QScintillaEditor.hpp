@@ -2,6 +2,8 @@
 
 #include "IEditorView.hpp"
 
+#include <QHash>
+
 class QsciScintilla;
 
 namespace forge::app::editor {
@@ -39,6 +41,9 @@ public:
     void clearAllBreakpointMarkers() override;
     void setExecutionLine(int line) override;
     void navigateToLine(int line) override;
+    void setReadOnly(bool readOnly) override;
+    void setRemoteCursorIndicator(const QString& peerId, int line) override;
+    void clearRemoteCursorIndicators() override;
 
     /// Exposed for unit tests inspecting QScintilla configuration.
     [[nodiscard]] QsciScintilla* rawScintilla() const noexcept;
@@ -54,7 +59,9 @@ private:
     int bpInvalidMarker_{-1};
     int execArrowMarker_{-1};
     int execLineBgMarker_{-1};
+    int remoteCursorMarker_{-1};
     int currentExecLine_{-1};
+    QHash<QString, int> remoteCursorLines_;
     QString lastSearchQuery_;
     bool lastSearchCaseSensitive_{false};
 };

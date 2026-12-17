@@ -45,11 +45,15 @@ public:
     virtual void clearAllBreakpointMarkers() = 0;
     virtual void setExecutionLine(int line) = 0;
     virtual void navigateToLine(int line) = 0;
+    virtual void setReadOnly(bool readOnly) = 0;
+    virtual void setRemoteCursorIndicator(const QString& peerId, int line) = 0;
+    virtual void clearRemoteCursorIndicators() = 0;
 
 signals:
     void modificationChanged(bool modified);
     void cursorPositionChanged(int line, int column);
     void breakpointToggleRequested(int line);
+    void textEdited();
 };
 
 } // namespace forge::app::editor

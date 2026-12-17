@@ -173,6 +173,7 @@ target_link_libraries(forge_ui_workflow_tests PRIVATE
     forge_terminal
     forge_debugger
     forge_git
+    forge_collab
 )
 
 target_compile_features(forge_ui_workflow_tests PRIVATE cxx_std_20)
@@ -250,6 +251,7 @@ target_link_libraries(forge_debugger_tests PRIVATE
     Qt6::Test
     forge_debugger
     forge_git
+    forge_collab
 )
 
 target_compile_features(forge_debugger_tests PRIVATE cxx_std_20)

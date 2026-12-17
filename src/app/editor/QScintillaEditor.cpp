@@ -80,6 +80,7 @@ QScintillaEditor::QScintillaEditor(QWidget* parent) : IEditorView(parent) {
                     emit breakpointToggleRequested(line + 1);
                 }
             });
+    connect(sci_, &QsciScintilla::textChanged, this, &IEditorView::textEdited);
 }
 
 void QScintillaEditor::applyBaseAppearance() {
@@ -137,9 +138,13 @@ void QScintillaEditor::applyBaseAppearance() {
     execLineBgMarker_ = sci_->markerDefine(QsciScintilla::Background);
     sci_->setMarkerBackgroundColor(QColor(0x27, 0x3b, 0x30), execLineBgMarker_);
 
+    remoteCursorMarker_ = sci_->markerDefine(QsciScintilla::VerticalLine);
+    sci_->setMarkerForegroundColor(QColor(0x61, 0xaf, 0xef), remoteCursorMarker_);
+    sci_->setMarkerBackgroundColor(QColor(0x61, 0xaf, 0xef), remoteCursorMarker_);
+
     const int marginMask = (1 << bpVerifiedMarker_) | (1 << bpPendingMarker_) |
                            (1 << bpUnresolvedMarker_) | (1 << bpInvalidMarker_) |
-                           (1 << execArrowMarker_);
+                           (1 << execArrowMarker_) | (1 << remoteCursorMarker_);
     sci_->setMarginMarkerMask(1, marginMask);
 
     // Indentation support.
@@ -346,6 +351,30 @@ void QScintillaEditor::navigateToLine(int line) {
     sci_->setCursorPosition(zeroLine, 0);
     sci_->ensureLineVisible(zeroLine);
     sci_->setFocus();
+}
+
+void QScintillaEditor::setReadOnly(bool readOnly) {
+    sci_->setReadOnly(readOnly);
+}
+
+void QScintillaEditor::setRemoteCursorIndicator(const QString& peerId, int line) {
+    if (remoteCursorLines_.contains(peerId)) {
+        const int oldLine = remoteCursorLines_.take(peerId);
+        if (oldLine > 0) {
+            sci_->markerDelete(oldLine - 1, remoteCursorMarker_);
+        }
+    }
+    if (line > 0 && remoteCursorMarker_ >= 0) {
+        sci_->markerAdd(line - 1, remoteCursorMarker_);
+        remoteCursorLines_.insert(peerId, line);
+    }
+}
+
+void QScintillaEditor::clearRemoteCursorIndicators() {
+    if (remoteCursorMarker_ >= 0) {
+        sci_->markerDeleteAll(remoteCursorMarker_);
+    }
+    remoteCursorLines_.clear();
 }
 
 QsciScintilla* QScintillaEditor::rawScintilla() const noexcept {

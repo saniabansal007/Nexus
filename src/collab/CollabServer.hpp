@@ -62,6 +62,7 @@ private:
     std::unique_ptr<QWebSocketServer> wsServer_;
     CollabSessionManager sessionManager_;
     std::unordered_map<QWebSocket*, ClientConnection> clients_;
+    std::unordered_map<std::string, CursorPresence> presences_;
 };
 
 } // namespace forge::collab

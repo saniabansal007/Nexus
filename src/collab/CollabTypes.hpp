@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -8,6 +9,8 @@
 #include <vector>
 
 namespace forge::collab {
+
+class CrdtDocument;
 
 /// Role-based access levels for collaborative workspace sessions.
 enum class ParticipantRole {
@@ -51,12 +54,25 @@ struct CollabUser {
     bool connected{true};
 };
 
+struct CursorPresence {
+    std::string userId;
+    std::string displayName;
+    std::string docId;
+    int line{1};
+    int column{1};
+    int selStartLine{1};
+    int selStartColumn{1};
+    int selEndLine{1};
+    int selEndColumn{1};
+};
+
 struct CollabWorkspace {
     std::string workspaceId;
     std::string name;
     std::string ownerUserId;
     std::unordered_map<std::string, CollabUser> members;
     std::unordered_map<std::string, InvitationToken> invitations;
+    std::unordered_map<std::string, std::shared_ptr<CrdtDocument>> documents;
 };
 
 struct CollabLogEntry {

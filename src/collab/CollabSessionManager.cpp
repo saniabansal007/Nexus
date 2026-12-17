@@ -341,11 +341,88 @@ bool CollabSessionManager::validateIncomingMessage(std::string_view rawText,
     }
     const std::string type = parsedOut["type"].get<std::string>();
     if (type != "AUTH_JOIN" && type != "ACTION_REQUEST" && type != "CREATE_INVITE" &&
-        type != "CHANGE_ROLE" && type != "PING") {
+        type != "CHANGE_ROLE" && type != "PING" && type != "DOC_OPEN" &&
+        type != "DOC_SYNC_SV" && type != "DOC_UPDATE" && type != "PRESENCE_UPDATE") {
         errorOut = "Unknown message type: " + type;
         return false;
     }
     return true;
+}
+
+std::shared_ptr<CrdtDocument> CollabSessionManager::getOrCreateDocument(
+    const std::string& workspaceId,
+    const std::string& userId,
+    const std::string& docId,
+    const std::string& initialContent,
+    std::string& errorOut) {
+    if (docId.empty() || docId.size() > 512) {
+        errorOut = "Invalid document identifier.";
+        return nullptr;
+    }
+    if (!authorizeAction(workspaceId, userId, CollabAction::ReadWorkspace, errorOut)) {
+        return nullptr;
+    }
+    auto wsIt = workspaces_.find(workspaceId);
+    if (wsIt == workspaces_.end()) {
+        errorOut = "Workspace not found.";
+        return nullptr;
+    }
+    auto& docs = wsIt->second.documents;
+    if (auto docIt = docs.find(docId); docIt != docs.end()) {
+        return docIt->second;
+    }
+
+    std::string seedText;
+    if (!initialContent.empty()) {
+        std::string editErr;
+        if (authorizeAction(workspaceId, userId, CollabAction::EditDocument, editErr)) {
+            seedText = initialContent;
+        }
+    }
+    auto doc = std::make_shared<CrdtDocument>(std::move(seedText));
+    docs.emplace(docId, doc);
+    recordLog("INFO", "doc_opened", workspaceId, userId, "Opened shared document '" + docId + "'");
+    return doc;
+}
+
+bool CollabSessionManager::applyDocumentUpdate(const std::string& workspaceId,
+                                               const std::string& userId,
+                                               const std::string& docId,
+                                               const std::vector<std::uint8_t>& updateBytes,
+                                               std::string& errorOut) {
+    if (docId.empty()) {
+        errorOut = "Missing document identifier.";
+        return false;
+    }
+    if (!authorizeAction(workspaceId, userId, CollabAction::EditDocument, errorOut)) {
+        return false;
+    }
+    auto wsIt = workspaces_.find(workspaceId);
+    if (wsIt == workspaces_.end()) {
+        errorOut = "Workspace not found.";
+        return false;
+    }
+    auto& docs = wsIt->second.documents;
+    auto docIt = docs.find(docId);
+    if (docIt == docs.end()) {
+        docIt = docs.emplace(docId, std::make_shared<CrdtDocument>()).first;
+    }
+    if (!docIt->second->applyRemoteUpdate(updateBytes, errorOut)) {
+        recordLog("WARN", "doc_update_invalid", workspaceId, userId, errorOut);
+        return false;
+    }
+    return true;
+}
+
+std::shared_ptr<CrdtDocument> CollabSessionManager::findDocument(
+    const std::string& workspaceId,
+    const std::string& docId) const {
+    auto wsIt = workspaces_.find(workspaceId);
+    if (wsIt == workspaces_.end()) {
+        return nullptr;
+    }
+    auto docIt = wsIt->second.documents.find(docId);
+    return docIt == wsIt->second.documents.end() ? nullptr : docIt->second;
 }
 
 const CollabWorkspace* CollabSessionManager::findWorkspace(

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "collab/CollabClient.hpp"
+#include "collab/CollabServer.hpp"
 #include "debugger/IDebuggerAdapter.hpp"
 #include "execution/IBuildService.hpp"
 #include "execution/IExecutionService.hpp"
@@ -64,6 +66,15 @@ public:
     [[nodiscard]] execution::RunOutputWidget* runOutputPanel() const noexcept;
     [[nodiscard]] debugger::DebuggerWidget* debuggerPanel() const noexcept;
     [[nodiscard]] git::GitPanelWidget* gitPanel() const noexcept;
+    [[nodiscard]] forge::collab::CollabClient* collabClient() const noexcept;
+    [[nodiscard]] forge::collab::CollabServer* collabServer() const noexcept;
+    [[nodiscard]] QString hostedWorkspaceId() const;
+    [[nodiscard]] QString hostedEditorInviteToken() const;
+    [[nodiscard]] QString hostedViewerInviteToken() const;
+    void joinCollabSession(const QUrl& serverUrl,
+                           const std::string& workspaceId,
+                           const std::string& inviteToken,
+                           const std::string& displayName);
     void refreshGitStatus();
     [[nodiscard]] bool isBuildActive() const noexcept;
     [[nodiscard]] bool isExecutionActive() const noexcept;
@@ -87,6 +98,9 @@ public slots:
     void onStepOutRequested();
     void onStopDebugRequested();
     void onToggleBreakpointAtCursorRequested();
+    void onHostCollabSessionRequested(bool showDialog = true);
+    void onJoinCollabSessionRequested();
+    void onLeaveCollabSessionRequested();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -129,11 +143,19 @@ private:
     void clearAllExecutionLineMarkers();
     void setExecutionLineInEditors(const std::string& filePath, std::uint32_t line);
 
+    [[nodiscard]] std::string relativeDocIdForPath(const QString& filePath) const;
+
     forge::workspace::WorkspaceManager workspaceManager_;
     std::unique_ptr<forge::execution::IBuildService> buildService_;
     std::unique_ptr<forge::execution::IExecutionService> executionService_;
     std::unique_ptr<forge::debugger::IDebuggerAdapter> debuggerAdapter_;
     std::unique_ptr<forge::git::GitService> gitService_;
+    std::unique_ptr<forge::collab::CollabServer> collabServer_;
+    std::unique_ptr<forge::collab::CollabClient> collabClient_;
+    bool suppressCollabEcho_{false};
+    QString hostedWorkspaceId_;
+    QString hostedEditorToken_;
+    QString hostedViewerToken_;
     std::filesystem::path gitRepoRoot_;
     forge::execution::JobId nextBuildJobId_{1};
     forge::execution::JobId activeBuildJobId_{0};
@@ -156,6 +178,9 @@ private:
     QAction* debugStepIntoAction_{nullptr};
     QAction* debugStepOutAction_{nullptr};
     QAction* toggleBreakpointAction_{nullptr};
+    QAction* hostCollabAction_{nullptr};
+    QAction* joinCollabAction_{nullptr};
+    QAction* leaveCollabAction_{nullptr};
 
     QDockWidget* explorerDock_{nullptr};
     QLabel* workspaceHeaderLabel_{nullptr};
@@ -174,6 +199,7 @@ private:
     git::GitPanelWidget* gitPanelWidget_{nullptr};
 
     QLabel* statusWorkspaceLabel_{nullptr};
+    QLabel* statusCollabLabel_{nullptr};
     QLabel* statusGitLabel_{nullptr};
     QLabel* statusJobLabel_{nullptr};
     QLabel* statusCursorLabel_{nullptr};

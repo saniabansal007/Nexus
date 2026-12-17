@@ -1,6 +1,7 @@
 #pragma once
 
 #include "collab/CollabTypes.hpp"
+#include "collab/CrdtDocument.hpp"
 
 #include <chrono>
 #include <functional>
@@ -39,7 +40,7 @@ struct AuthJoinResult {
 /// Server-side session, identity, invitation, RBAC, message validation, and structured log manager.
 class CollabSessionManager final {
 public:
-    static constexpr std::size_t kMaxMessageBytes = 64 * 1024;
+    static constexpr std::size_t kMaxMessageBytes = 256 * 1024;
 
     using LogCallback = std::function<void(const CollabLogEntry&)>;
 
@@ -78,6 +79,23 @@ public:
                                   const std::string& targetUserId,
                                   ParticipantRole newRole,
                                   std::string& errorOut);
+
+    [[nodiscard]] std::shared_ptr<CrdtDocument> getOrCreateDocument(
+        const std::string& workspaceId,
+        const std::string& userId,
+        const std::string& docId,
+        const std::string& initialContent,
+        std::string& errorOut);
+
+    [[nodiscard]] bool applyDocumentUpdate(const std::string& workspaceId,
+                                           const std::string& userId,
+                                           const std::string& docId,
+                                           const std::vector<std::uint8_t>& updateBytes,
+                                           std::string& errorOut);
+
+    [[nodiscard]] std::shared_ptr<CrdtDocument> findDocument(
+        const std::string& workspaceId,
+        const std::string& docId) const;
 
     void markDisconnected(const std::string& workspaceId, const std::string& userId);
 

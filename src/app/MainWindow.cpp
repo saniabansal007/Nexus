@@ -15,17 +15,22 @@
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDockWidget>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemModel>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QShortcut>
 #include <QStatusBar>
@@ -67,7 +72,9 @@ MainWindow::MainWindow(QWidget* parent)
       buildService_(std::make_unique<forge::execution::GccClangBuildService>()),
       executionService_(std::make_unique<forge::execution::WorkerExecutionService>()),
       debuggerAdapter_(std::make_unique<forge::debugger::GdbMiAdapter>()),
-      gitService_(std::make_unique<forge::git::GitService>()) {
+      gitService_(std::make_unique<forge::git::GitService>()),
+      collabServer_(std::make_unique<forge::collab::CollabServer>(this)),
+      collabClient_(std::make_unique<forge::collab::CollabClient>(this)) {
     resize(1280, 820);
     setDockNestingEnabled(true);
 
@@ -77,6 +84,68 @@ MainWindow::MainWindow(QWidget* parent)
     setupBottomPanelDock();
     setupStatusBar();
     updateWorkspacePresentation();
+
+    connect(collabClient_.get(), &forge::collab::CollabClient::authenticated, this,
+            [this](const QString&, const QString& role) {
+                const bool readOnly = (role == QStringLiteral("viewer"));
+                for (int i = 0; i < editorTabs_->count(); ++i) {
+                    if (auto* ed = editorAt(i)) {
+                        ed->setReadOnly(readOnly);
+                        if (workspaceManager_.isOpen()) {
+                            const std::string docId =
+                                relativeDocIdForPath(editorTabs_->tabToolTip(i));
+                            collabClient_->openDocument(docId, ed->text().toStdString());
+                        }
+                    }
+                }
+                if (statusCollabLabel_) {
+                    const QString hostTag =
+                        (collabServer_ && collabServer_->isListening())
+                            ? QStringLiteral("Hosting :%1 | %2").arg(collabServer_->port()).arg(role)
+                            : role;
+                    statusCollabLabel_->setText(QStringLiteral("Collab: %1").arg(hostTag));
+                }
+                if (leaveCollabAction_) {
+                    leaveCollabAction_->setEnabled(true);
+                }
+                statusBar()->showMessage(
+                    QStringLiteral("Joined collaboration session as %1").arg(role), 4000);
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::disconnected, this, [this]() {
+        if (statusCollabLabel_ && (!collabServer_ || !collabServer_->isListening())) {
+            statusCollabLabel_->setText(QStringLiteral("Collab: Off"));
+        }
+    });
+    connect(collabClient_.get(), &forge::collab::CollabClient::errorReceived, this,
+            [this](const QString&, const QString& msg) {
+                statusBar()->showMessage(QStringLiteral("Collab error: %1").arg(msg), 5000);
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::documentTextUpdated, this,
+            [this](const QString& docId, const QString& fullText) {
+                for (int i = 0; i < editorTabs_->count(); ++i) {
+                    if (auto* ed = editorAt(i)) {
+                        if (relativeDocIdForPath(editorTabs_->tabToolTip(i)) ==
+                            docId.toStdString()) {
+                            if (ed->text() != fullText) {
+                                suppressCollabEcho_ = true;
+                                ed->setText(fullText);
+                                suppressCollabEcho_ = false;
+                            }
+                        }
+                    }
+                }
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::presenceUpdated, this,
+            [this](const forge::collab::CursorPresence& pres) {
+                for (int i = 0; i < editorTabs_->count(); ++i) {
+                    if (auto* ed = editorAt(i)) {
+                        if (relativeDocIdForPath(editorTabs_->tabToolTip(i)) == pres.docId) {
+                            ed->setRemoteCursorIndicator(
+                                QString::fromStdString(pres.userId), pres.line);
+                        }
+                    }
+                }
+            });
 }
 
 bool MainWindow::openWorkspace(const forge::workspace::WorkspaceInfo& workspace) {
@@ -255,9 +324,16 @@ void MainWindow::setupMenusAndToolbar() {
             &MainWindow::onToggleBreakpointAtCursorRequested);
 
     auto* collabMenu = menuBar()->addMenu(QStringLiteral("&Collaborate"));
-    auto* collabAction =
-        collabMenu->addAction(QStringLiteral("Host / Join Session (Not Yet Implemented)"));
-    collabAction->setEnabled(false);
+    hostCollabAction_ = collabMenu->addAction(QStringLiteral("&Host Session..."));
+    connect(hostCollabAction_, &QAction::triggered, this,
+            [this]() { onHostCollabSessionRequested(true); });
+    joinCollabAction_ = collabMenu->addAction(QStringLiteral("&Join Session..."));
+    connect(joinCollabAction_, &QAction::triggered, this,
+            &MainWindow::onJoinCollabSessionRequested);
+    leaveCollabAction_ = collabMenu->addAction(QStringLiteral("&Leave / Stop Session"));
+    leaveCollabAction_->setEnabled(false);
+    connect(leaveCollabAction_, &QAction::triggered, this,
+            &MainWindow::onLeaveCollabSessionRequested);
 
     auto* toolbar = addToolBar(QStringLiteral("Main Toolbar"));
     toolbar->setObjectName(QStringLiteral("MainToolbar"));
@@ -278,7 +354,9 @@ void MainWindow::setupMenusAndToolbar() {
     toolbar->addAction(debugStepOutAction_);
     toolbar->addAction(toggleBreakpointAction_);
     toolbar->addSeparator();
-    toolbar->addAction(collabAction);
+    toolbar->addAction(hostCollabAction_);
+    toolbar->addAction(joinCollabAction_);
+    toolbar->addAction(leaveCollabAction_);
 }
 
 void MainWindow::setupFileExplorerDock() {
@@ -636,11 +714,13 @@ void MainWindow::setupBottomPanelDock() {
 
 void MainWindow::setupStatusBar() {
     statusWorkspaceLabel_ = new QLabel(this);
+    statusCollabLabel_ = new QLabel(QStringLiteral("Collab: Off"), this);
     statusGitLabel_ = new QLabel(QStringLiteral("Git: -"), this);
     statusJobLabel_ = new QLabel(QStringLiteral("Build/Run: Idle"), this);
     statusCursorLabel_ = new QLabel(QStringLiteral("Ln 1, Col 1"), this);
 
     statusBar()->addPermanentWidget(statusWorkspaceLabel_, 1);
+    statusBar()->addPermanentWidget(statusCollabLabel_);
     statusBar()->addPermanentWidget(statusGitLabel_);
     statusBar()->addPermanentWidget(statusJobLabel_);
     statusBar()->addPermanentWidget(statusCursorLabel_);
@@ -970,12 +1050,31 @@ bool MainWindow::openFileInEditor(const QString& filePath) {
     });
 
     connect(editor, &editor::IEditorView::cursorPositionChanged, this,
-            [this, editor](int line, int column) {
+            [this, editor, filePath](int line, int column) {
                 if (editorTabs_->currentWidget() == editor) {
                     statusCursorLabel_->setText(
                         QStringLiteral("Ln %1, Col %2").arg(line).arg(column));
                 }
+                if (collabClient_ && collabClient_->isAuthenticated()) {
+                    forge::collab::CursorPresence pres;
+                    pres.docId = relativeDocIdForPath(filePath);
+                    pres.line = line;
+                    pres.column = column;
+                    pres.selStartLine = line;
+                    pres.selStartColumn = column;
+                    pres.selEndLine = line;
+                    pres.selEndColumn = column;
+                    collabClient_->sendPresence(pres);
+                }
             });
+
+    connect(editor, &editor::IEditorView::textEdited, this, [this, editor, filePath]() {
+        if (suppressCollabEcho_ || !collabClient_ || !collabClient_->isAuthenticated()) {
+            return;
+        }
+        collabClient_->submitLocalTextChange(
+            relativeDocIdForPath(filePath), editor->text().toStdString());
+    });
 
     connect(editor, &editor::IEditorView::breakpointToggleRequested, this,
             [this, filePath](int line) {
@@ -983,6 +1082,12 @@ bool MainWindow::openFileInEditor(const QString& filePath) {
                     toggleBreakpointAt(filePath, static_cast<quint32>(line));
                 }
             });
+
+    if (collabClient_ && collabClient_->isAuthenticated()) {
+        editor->setReadOnly(collabClient_->role() == forge::collab::ParticipantRole::Viewer);
+        collabClient_->openDocument(
+            relativeDocIdForPath(filePath), editor->text().toStdString());
+    }
 
     editorTabs_->setCurrentIndex(tabIndex);
     updateTabTitle(tabIndex);
@@ -1811,6 +1916,168 @@ debugger::DebuggerWidget* MainWindow::debuggerPanel() const noexcept {
 
 git::GitPanelWidget* MainWindow::gitPanel() const noexcept {
     return gitPanelWidget_;
+}
+
+forge::collab::CollabClient* MainWindow::collabClient() const noexcept {
+    return collabClient_.get();
+}
+
+forge::collab::CollabServer* MainWindow::collabServer() const noexcept {
+    return collabServer_.get();
+}
+
+QString MainWindow::hostedWorkspaceId() const {
+    return hostedWorkspaceId_;
+}
+
+QString MainWindow::hostedEditorInviteToken() const {
+    return hostedEditorToken_;
+}
+
+QString MainWindow::hostedViewerInviteToken() const {
+    return hostedViewerToken_;
+}
+
+void MainWindow::onHostCollabSessionRequested(bool showDialog) {
+    if (!workspaceManager_.isOpen()) {
+        if (showDialog) {
+            QMessageBox::information(this, QStringLiteral("Host Collaboration Session"),
+                                     QStringLiteral("Open a workspace first."));
+        }
+        return;
+    }
+
+    if (!collabServer_->isListening() && !collabServer_->start(QHostAddress::LocalHost, 0)) {
+        if (showDialog) {
+            QMessageBox::warning(this, QStringLiteral("Host Collaboration Session"),
+                                 QStringLiteral("Failed to start WebSocket collaboration server."));
+        }
+        return;
+    }
+
+    const std::string dirName = workspaceManager_.current().rootPath.filename().string();
+    const std::string wsName = dirName.empty() ? "FORGE Workspace" : dirName;
+    const auto wsRes = collabServer_->sessionManager().createWorkspace(wsName, "Host");
+    if (!wsRes.ok) {
+        return;
+    }
+
+    const auto hostInv = collabServer_->sessionManager().createInvitation(
+        wsRes.workspaceId, wsRes.ownerUserId, forge::collab::ParticipantRole::Host,
+        std::chrono::seconds(3600));
+    const auto editorInv = collabServer_->sessionManager().createInvitation(
+        wsRes.workspaceId, wsRes.ownerUserId, forge::collab::ParticipantRole::Editor,
+        std::chrono::seconds(3600));
+    const auto viewerInv = collabServer_->sessionManager().createInvitation(
+        wsRes.workspaceId, wsRes.ownerUserId, forge::collab::ParticipantRole::Viewer,
+        std::chrono::seconds(3600));
+    if (!hostInv.ok || !editorInv.ok || !viewerInv.ok) {
+        return;
+    }
+
+    hostedWorkspaceId_ = QString::fromStdString(wsRes.workspaceId);
+    hostedEditorToken_ = QString::fromStdString(editorInv.invitation.token);
+    hostedViewerToken_ = QString::fromStdString(viewerInv.invitation.token);
+
+    joinCollabSession(collabServer_->url(), wsRes.workspaceId, hostInv.invitation.token, "Host");
+    if (leaveCollabAction_) {
+        leaveCollabAction_->setEnabled(true);
+    }
+
+    if (showDialog) {
+        QDialog dlg(this);
+        dlg.setWindowTitle(QStringLiteral("Collaboration Session Hosted"));
+        auto* layout = new QVBoxLayout(&dlg);
+        auto* info = new QPlainTextEdit(&dlg);
+        info->setReadOnly(true);
+        info->setPlainText(
+            QStringLiteral("Server URL: %1\nWorkspace ID: %2\n\nEditor Invite Token:\n%3\n\n"
+                           "Viewer Invite Token:\n%4")
+                .arg(collabServer_->url().toString(), hostedWorkspaceId_,
+                     hostedEditorToken_, hostedViewerToken_));
+        info->setMinimumSize(480, 180);
+        layout->addWidget(info);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok, &dlg);
+        connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        layout->addWidget(buttons);
+        dlg.exec();
+    }
+}
+
+void MainWindow::onJoinCollabSessionRequested() {
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Join Collaboration Session"));
+    auto* form = new QFormLayout(&dlg);
+
+    auto* urlEdit = new QLineEdit(QStringLiteral("ws://127.0.0.1:"), &dlg);
+    auto* wsEdit = new QLineEdit(&dlg);
+    auto* tokenEdit = new QLineEdit(&dlg);
+    auto* nameEdit = new QLineEdit(QStringLiteral("Collaborator"), &dlg);
+
+    form->addRow(QStringLiteral("Server URL:"), urlEdit);
+    form->addRow(QStringLiteral("Workspace ID:"), wsEdit);
+    form->addRow(QStringLiteral("Invite Token:"), tokenEdit);
+    form->addRow(QStringLiteral("Display Name:"), nameEdit);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    form->addRow(buttons);
+
+    if (dlg.exec() == QDialog::Accepted) {
+        joinCollabSession(QUrl(urlEdit->text().trimmed()),
+                          wsEdit->text().trimmed().toStdString(),
+                          tokenEdit->text().trimmed().toStdString(),
+                          nameEdit->text().trimmed().toStdString());
+        if (leaveCollabAction_) {
+            leaveCollabAction_->setEnabled(true);
+        }
+    }
+}
+
+void MainWindow::onLeaveCollabSessionRequested() {
+    if (collabClient_) {
+        collabClient_->disconnectFromSession();
+    }
+    if (collabServer_ && collabServer_->isListening()) {
+        collabServer_->stop();
+    }
+    for (int i = 0; i < editorTabs_->count(); ++i) {
+        if (auto* ed = editorAt(i)) {
+            ed->setReadOnly(false);
+            ed->clearRemoteCursorIndicators();
+        }
+    }
+    if (leaveCollabAction_) {
+        leaveCollabAction_->setEnabled(false);
+    }
+    if (statusCollabLabel_) {
+        statusCollabLabel_->setText(QStringLiteral("Collab: Off"));
+    }
+    statusBar()->showMessage(QStringLiteral("Left collaboration session."), 3000);
+}
+
+void MainWindow::joinCollabSession(const QUrl& serverUrl,
+                                   const std::string& workspaceId,
+                                   const std::string& inviteToken,
+                                   const std::string& displayName) {
+    if (collabClient_) {
+        collabClient_->connectAndJoin(serverUrl, workspaceId, inviteToken, displayName);
+    }
+}
+
+std::string MainWindow::relativeDocIdForPath(const QString& filePath) const {
+    if (!workspaceManager_.isOpen()) {
+        return QFileInfo(filePath).fileName().toStdString();
+    }
+    std::error_code ec;
+    const auto rel = std::filesystem::relative(
+        std::filesystem::path(filePath.toStdString()),
+        workspaceManager_.current().rootPath, ec);
+    if (ec || rel.empty()) {
+        return QFileInfo(filePath).fileName().toStdString();
+    }
+    return rel.generic_string();
 }
 
 void MainWindow::refreshGitStatus() {

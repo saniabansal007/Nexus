@@ -1,5 +1,7 @@
+#include "collab/CollabClient.hpp"
 #include "collab/CollabServer.hpp"
 #include "collab/CollabSessionManager.hpp"
+#include "collab/CrdtDocument.hpp"
 
 #include <QWebSocket>
 #include <QtTest/QtTest>
@@ -24,6 +26,10 @@ private slots:
     void enforcesServerSideRolePermissionsOverWebSocket();
     void handlesInvalidMalformedAndUnauthenticatedMessages();
     void handlesDisconnectsAndBroadcastsPeerLeftWithLogs();
+    void crdtConvergenceAcrossOutOfOrderConcurrentEdits();
+    void viewerCannotPushCrdtDocUpdateOverWebSocket();
+    void reconnectRecoveryMergesOfflineEditsWithoutDataLoss();
+    void twoSeparateCollabClientsEditSameFileAndSharePresence();
 };
 
 void ForgeCollabTest::createsWorkspaceIssuesExpiringTokensAndRejoinsWithStableIds() {
@@ -314,6 +320,214 @@ void ForgeCollabTest::handlesDisconnectsAndBroadcastsPeerLeftWithLogs() {
         observedLogs.begin(), observedLogs.end(),
         [](const CollabLogEntry& e) { return e.event == "peer_disconnected"; });
     QVERIFY(hasDisconnectLog);
+}
+
+void ForgeCollabTest::crdtConvergenceAcrossOutOfOrderConcurrentEdits() {
+    CrdtDocument seed("int main() {\n    return 0;\n}\n");
+    const auto snapshot = seed.encodeSnapshot();
+
+    CrdtDocument r1;
+    CrdtDocument r2;
+    CrdtDocument r3;
+    std::string err;
+    QVERIFY(r1.applyRemoteUpdate(snapshot, err));
+    QVERIFY(r2.applyRemoteUpdate(snapshot, err));
+    QVERIFY(r3.applyRemoteUpdate(snapshot, err));
+
+    // Concurrent edits from 3 users at overlapping/nearby positions:
+    const auto u1 = r1.insert(13, "    int x = 1;\n");
+    const auto u2 = r2.insert(0, "// FORGE CRDT\n");
+    const auto u3 = r3.remove(24, 1); // remove '0'
+    const auto u3b = r3.insert(24, "42");
+
+    // Replicas applying all updates in different permutations must converge identically:
+    CrdtDocument p1;
+    CrdtDocument p2;
+    CrdtDocument p3;
+    QVERIFY(p1.applyRemoteUpdate(snapshot, err));
+    QVERIFY(p2.applyRemoteUpdate(snapshot, err));
+    QVERIFY(p3.applyRemoteUpdate(snapshot, err));
+
+    // Order 1: u1 -> u2 -> u3 -> u3b
+    QVERIFY(p1.applyRemoteUpdate(u1, err));
+    QVERIFY(p1.applyRemoteUpdate(u2, err));
+    QVERIFY(p1.applyRemoteUpdate(u3, err));
+    QVERIFY(p1.applyRemoteUpdate(u3b, err));
+
+    // Order 2: u3 -> u3b -> u1 -> u2
+    QVERIFY(p2.applyRemoteUpdate(u3, err));
+    QVERIFY(p2.applyRemoteUpdate(u3b, err));
+    QVERIFY(p2.applyRemoteUpdate(u1, err));
+    QVERIFY(p2.applyRemoteUpdate(u2, err));
+
+    // Order 3: u2 -> u3 -> u1 -> u3b
+    QVERIFY(p3.applyRemoteUpdate(u2, err));
+    QVERIFY(p3.applyRemoteUpdate(u3, err));
+    QVERIFY(p3.applyRemoteUpdate(u1, err));
+    QVERIFY(p3.applyRemoteUpdate(u3b, err));
+
+    const std::string expected = p1.text();
+    QCOMPARE(p2.text(), expected);
+    QCOMPARE(p3.text(), expected);
+    QVERIFY(expected.find("// FORGE CRDT\n") != std::string::npos);
+    QVERIFY(expected.find("int x = 1;") != std::string::npos);
+    QVERIFY(expected.find("return 42;") != std::string::npos);
+}
+
+void ForgeCollabTest::viewerCannotPushCrdtDocUpdateOverWebSocket() {
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+
+    const auto ws = server.sessionManager().createWorkspace("Doc RBAC", "Host");
+    const auto ownerInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Host, std::chrono::seconds(300));
+    const auto viewerInv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Viewer, std::chrono::seconds(300));
+
+    CollabClient ownerClient;
+    ownerClient.setAutoReconnect(false);
+    ownerClient.connectAndJoin(server.url(), ws.workspaceId, ownerInv.invitation.token, "Host");
+    QVERIFY(QTest::qWaitFor([&]() { return ownerClient.isAuthenticated(); }, 5000));
+    ownerClient.openDocument("main.cpp", "const int k = 1;\n");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return ownerClient.documentText("main.cpp") == "const int k = 1;\n";
+    }, 5000));
+
+    QWebSocket viewerSock;
+    QStringList viewerMsgs;
+    connect(&viewerSock, &QWebSocket::textMessageReceived, &viewerSock,
+            [&](const QString& m) { viewerMsgs.push_back(m); });
+    viewerSock.open(server.url());
+    QVERIFY(QTest::qWaitFor([&]() { return viewerSock.state() == QAbstractSocket::ConnectedState; }, 5000));
+    viewerSock.sendTextMessage(QString::fromStdString(nlohmann::json{
+        {"type", "AUTH_JOIN"},
+        {"workspaceId", ws.workspaceId},
+        {"inviteToken", viewerInv.invitation.token},
+        {"displayName", "Viewer"}
+    }.dump()));
+    QVERIFY(waitForMessages(viewerMsgs, 1));
+
+    CrdtDocument rogueDoc("const int k = 1;\n");
+    const auto rogueDelta = rogueDoc.insert(0, "// hacked\n");
+    const QByteArray raw(reinterpret_cast<const char*>(rogueDelta.data()),
+                         static_cast<qsizetype>(rogueDelta.size()));
+    viewerSock.sendTextMessage(QString::fromStdString(nlohmann::json{
+        {"type", "DOC_UPDATE"},
+        {"docId", "main.cpp"},
+        {"updateBase64", raw.toBase64().toStdString()}
+    }.dump()));
+    QVERIFY(waitForMessages(viewerMsgs, 2));
+    const auto errJson = nlohmann::json::parse(viewerMsgs[1].toStdString());
+    QCOMPARE(errJson["code"].get<std::string>(), std::string("PERMISSION_DENIED"));
+
+    const auto serverDoc = server.sessionManager().findDocument(ws.workspaceId, "main.cpp");
+    QVERIFY(serverDoc != nullptr);
+    QCOMPARE(serverDoc->text(), std::string("const int k = 1;\n"));
+}
+
+void ForgeCollabTest::reconnectRecoveryMergesOfflineEditsWithoutDataLoss() {
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+
+    const auto ws = server.sessionManager().createWorkspace("Reconnect WS", "Alice");
+    const auto inv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Editor, std::chrono::seconds(300));
+
+    CollabClient clientA;
+    CollabClient clientB;
+    clientA.setAutoReconnect(false);
+    clientB.setAutoReconnect(false);
+
+    clientA.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Alice");
+    clientB.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientA.isAuthenticated() && clientB.isAuthenticated();
+    }, 5000));
+
+    clientA.openDocument("app.cpp", "line1\nline2\n");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientA.documentText("app.cpp") == "line1\nline2\n";
+    }, 5000));
+    clientB.openDocument("app.cpp");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientB.documentText("app.cpp") == "line1\nline2\n";
+    }, 5000));
+
+    // Disconnect Bob, make concurrent offline edit on Bob and online edit on Alice.
+    clientB.disconnectFromSession();
+    QVERIFY(QTest::qWaitFor([&]() { return !clientB.isAuthenticated(); }, 5000));
+
+    clientA.submitLocalTextChange("app.cpp", "// Alice online\nline1\nline2\n");
+    clientB.submitLocalTextChange("app.cpp", "line1\nline2\n// Bob offline\n");
+
+    // Reconnect Bob -> state-vector sync merges both edits without data loss!
+    clientB.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+    QVERIFY(QTest::qWaitFor([&]() {
+        const std::string a = clientA.documentText("app.cpp");
+        const std::string b = clientB.documentText("app.cpp");
+        return a == b &&
+               a.find("// Alice online") != std::string::npos &&
+               a.find("// Bob offline") != std::string::npos;
+    }, 5000));
+}
+
+void ForgeCollabTest::twoSeparateCollabClientsEditSameFileAndSharePresence() {
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+
+    const auto ws = server.sessionManager().createWorkspace("Pair Prog", "Alice");
+    const auto inv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Editor, std::chrono::seconds(300));
+
+    CollabClient clientA;
+    CollabClient clientB;
+    clientA.setAutoReconnect(false);
+    clientB.setAutoReconnect(false);
+
+    std::vector<CursorPresence> presencesSeenByB;
+    connect(&clientB, &CollabClient::presenceUpdated, &clientB,
+            [&](const CursorPresence& p) { presencesSeenByB.push_back(p); });
+
+    clientA.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Alice");
+    clientB.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientA.isAuthenticated() && clientB.isAuthenticated();
+    }, 5000));
+
+    clientA.openDocument("main.cpp", "int main() {\n    return 0;\n}\n");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientA.documentText("main.cpp") == "int main() {\n    return 0;\n}\n";
+    }, 5000));
+    clientB.openDocument("main.cpp");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientB.documentText("main.cpp") == "int main() {\n    return 0;\n}\n";
+    }, 5000));
+
+    // Alice sends cursor & selection presence
+    CursorPresence p;
+    p.docId = "main.cpp";
+    p.line = 2;
+    p.column = 5;
+    p.selStartLine = 2;
+    p.selStartColumn = 5;
+    p.selEndLine = 2;
+    p.selEndColumn = 14;
+    clientA.sendPresence(p);
+    QVERIFY(QTest::qWaitFor([&]() { return !presencesSeenByB.empty(); }, 5000));
+    QCOMPARE(presencesSeenByB.back().displayName, std::string("Alice"));
+    QCOMPARE(presencesSeenByB.back().line, 2);
+
+    // Simultaneous edits from Alice and Bob
+    clientA.submitLocalTextChange("main.cpp", "// Alice\nint main() {\n    return 0;\n}\n");
+    clientB.submitLocalTextChange("main.cpp", "int main() {\n    return 0;\n}\n// Bob\n");
+
+    QVERIFY(QTest::qWaitFor([&]() {
+        const std::string a = clientA.documentText("main.cpp");
+        const std::string b = clientB.documentText("main.cpp");
+        return a == b &&
+               a.find("// Alice") != std::string::npos &&
+               a.find("// Bob") != std::string::npos;
+    }, 5000));
 }
 
 QTEST_MAIN(ForgeCollabTest)
