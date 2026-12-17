@@ -1,4 +1,6 @@
 #include "MainWindow.hpp"
+#include "debugger/DebuggerWidget.hpp"
+#include "debugger/GdbMiAdapter.hpp"
 #include "editor/FindReplaceBar.hpp"
 #include "editor/IEditorView.hpp"
 #include "editor/QScintillaEditor.hpp"
@@ -62,7 +64,8 @@ QWidget* makeReservedPanelNotice(const QString& title, const QString& descriptio
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
       buildService_(std::make_unique<forge::execution::GccClangBuildService>()),
-      executionService_(std::make_unique<forge::execution::WorkerExecutionService>()) {
+      executionService_(std::make_unique<forge::execution::WorkerExecutionService>()),
+      debuggerAdapter_(std::make_unique<forge::debugger::GdbMiAdapter>()) {
     resize(1280, 820);
     setDockNestingEnabled(true);
 
@@ -210,8 +213,43 @@ void MainWindow::setupMenusAndToolbar() {
     stopAction_->setShortcut(QKeySequence(QStringLiteral("Shift+F5")));
     stopAction_->setEnabled(false);
     connect(stopAction_, &QAction::triggered, this, &MainWindow::onStopAnyActiveJobRequested);
-    auto* debugAction = runMenu->addAction(QStringLiteral("Start Debugger (Not Yet Implemented)"));
-    debugAction->setEnabled(false);
+    runMenu->addSeparator();
+
+    debugAction_ = runMenu->addAction(QStringLiteral("Start / &Continue Debugging"));
+    debugAction_->setShortcut(QKeySequence(QStringLiteral("F5")));
+    connect(debugAction_, &QAction::triggered, this, [this]() {
+        if (debuggerAdapter_ &&
+            debuggerAdapter_->state() == forge::debugger::DebuggerState::Paused) {
+            onContinueDebugRequested();
+        } else {
+            onStartDebugRequested();
+        }
+    });
+
+    debugPauseAction_ = runMenu->addAction(QStringLiteral("&Pause Debugger"));
+    debugPauseAction_->setShortcut(QKeySequence(QStringLiteral("F6")));
+    debugPauseAction_->setEnabled(false);
+    connect(debugPauseAction_, &QAction::triggered, this, &MainWindow::onPauseDebugRequested);
+
+    debugStepOverAction_ = runMenu->addAction(QStringLiteral("Step &Over"));
+    debugStepOverAction_->setShortcut(QKeySequence(QStringLiteral("F10")));
+    debugStepOverAction_->setEnabled(false);
+    connect(debugStepOverAction_, &QAction::triggered, this, &MainWindow::onStepOverRequested);
+
+    debugStepIntoAction_ = runMenu->addAction(QStringLiteral("Step &Into"));
+    debugStepIntoAction_->setShortcut(QKeySequence(QStringLiteral("F11")));
+    debugStepIntoAction_->setEnabled(false);
+    connect(debugStepIntoAction_, &QAction::triggered, this, &MainWindow::onStepIntoRequested);
+
+    debugStepOutAction_ = runMenu->addAction(QStringLiteral("Step Ou&t"));
+    debugStepOutAction_->setShortcut(QKeySequence(QStringLiteral("Shift+F11")));
+    debugStepOutAction_->setEnabled(false);
+    connect(debugStepOutAction_, &QAction::triggered, this, &MainWindow::onStepOutRequested);
+
+    toggleBreakpointAction_ = runMenu->addAction(QStringLiteral("Toggle &Breakpoint"));
+    toggleBreakpointAction_->setShortcut(QKeySequence(QStringLiteral("F9")));
+    connect(toggleBreakpointAction_, &QAction::triggered, this,
+            &MainWindow::onToggleBreakpointAtCursorRequested);
 
     auto* collabMenu = menuBar()->addMenu(QStringLiteral("&Collaborate"));
     auto* collabAction =
@@ -230,7 +268,12 @@ void MainWindow::setupMenusAndToolbar() {
     toolbar->addAction(buildAction_);
     toolbar->addAction(executeAction_);
     toolbar->addAction(stopAction_);
-    toolbar->addAction(debugAction);
+    toolbar->addAction(debugAction_);
+    toolbar->addAction(debugPauseAction_);
+    toolbar->addAction(debugStepOverAction_);
+    toolbar->addAction(debugStepIntoAction_);
+    toolbar->addAction(debugStepOutAction_);
+    toolbar->addAction(toggleBreakpointAction_);
     toolbar->addSeparator();
     toolbar->addAction(collabAction);
 }
@@ -405,12 +448,37 @@ void MainWindow::setupBottomPanelDock() {
             executionService_->closeStdin(activeExecutionJobId_);
         }
     });
-    bottomTabs_->addTab(
-        makeReservedPanelNotice(
-            QStringLiteral("Debugger"),
-            QStringLiteral("Reserved for GDB/MI call stack, breakpoints, and variable inspection."),
-            bottomTabs_),
-        QStringLiteral("Debugger"));
+    debuggerWidget_ = new debugger::DebuggerWidget(bottomTabs_);
+    bottomTabs_->addTab(debuggerWidget_, QStringLiteral("Debugger"));
+
+    connect(debuggerWidget_, &debugger::DebuggerWidget::startDebugRequested, this,
+            &MainWindow::onStartDebugRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::continueRequested, this,
+            &MainWindow::onContinueDebugRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::pauseRequested, this,
+            &MainWindow::onPauseDebugRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::stepOverRequested, this,
+            &MainWindow::onStepOverRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::stepIntoRequested, this,
+            &MainWindow::onStepIntoRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::stepOutRequested, this,
+            &MainWindow::onStepOutRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::stopRequested, this,
+            &MainWindow::onStopDebugRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::toggleBreakpointRequested, this,
+            &MainWindow::onToggleBreakpointAtCursorRequested);
+    connect(debuggerWidget_, &debugger::DebuggerWidget::removeBreakpointRequested, this,
+            [this](const QString& filePath, quint32 line) {
+                toggleBreakpointAt(filePath, line);
+            });
+    connect(debuggerWidget_, &debugger::DebuggerWidget::breakpointActivated, this,
+            [this](const QString& filePath, quint32 line) {
+                if (openFileInEditor(filePath)) {
+                    if (auto* ed = currentEditor()) {
+                        ed->navigateToLine(static_cast<int>(line));
+                    }
+                }
+            });
 
     bottomDock_->setWidget(bottomTabs_);
     addDockWidget(Qt::BottomDockWidgetArea, bottomDock_);
@@ -761,8 +829,24 @@ bool MainWindow::openFileInEditor(const QString& filePath) {
                 }
             });
 
+    connect(editor, &editor::IEditorView::breakpointToggleRequested, this,
+            [this, filePath](int line) {
+                if (line > 0) {
+                    toggleBreakpointAt(filePath, static_cast<quint32>(line));
+                }
+            });
+
     editorTabs_->setCurrentIndex(tabIndex);
     updateTabTitle(tabIndex);
+    syncEditorBreakpointMarkers(filePath);
+    if (!activeDebugFile_.empty() && activeDebugLine_ > 0) {
+        const QFileInfo openInfo(filePath);
+        const QFileInfo dbgInfo(QString::fromStdString(activeDebugFile_));
+        if (openInfo.canonicalFilePath() == dbgInfo.canonicalFilePath() ||
+            filePath == QString::fromStdString(activeDebugFile_)) {
+            editor->setExecutionLine(static_cast<int>(activeDebugLine_));
+        }
+    }
     editor->focusEditor();
     return true;
 }
@@ -967,7 +1051,7 @@ void MainWindow::onBuildCurrentFileRequested() {
             [this, result]() {
                 activeBuildJobId_ = 0;
                 buildAction_->setEnabled(true);
-                stopAction_->setEnabled(activeExecutionJobId_ != 0);
+                updateDebuggerActionStates();
                 buildOutputWidget_->showBuildResult(result);
                 if (result.metadata.finalState == forge::execution::JobState::Completed) {
                     lastBuiltExecutable_ = result.outputBinary;
@@ -1117,6 +1201,423 @@ void MainWindow::onStopAnyActiveJobRequested() {
     if (activeExecutionJobId_ != 0) {
         onStopExecutionRequested();
     }
+    if (isDebuggingActive()) {
+        onStopDebugRequested();
+    }
+}
+
+void MainWindow::onStartDebugRequested() {
+    if (!workspaceManager_.isOpen()) {
+        QMessageBox::information(this, QStringLiteral("Debugger"),
+                                 QStringLiteral("Open a workspace first."));
+        return;
+    }
+    if (isDebuggingActive()) {
+        return;
+    }
+
+    const int tabIdx = editorTabs_->currentIndex();
+    auto* editor = editorAt(tabIdx);
+    if (editor == nullptr) {
+        if (!lastBuiltExecutable_.empty()) {
+            startDebugSessionForExecutable(lastBuiltExecutable_);
+            return;
+        }
+        QMessageBox::information(this, QStringLiteral("Debugger"),
+                                 QStringLiteral("Open a C++ source file in the editor to debug."));
+        return;
+    }
+
+    if (editor->isModified() && !saveEditorTab(tabIdx)) {
+        return;
+    }
+
+    const QString sourcePath = editorTabs_->tabToolTip(tabIdx);
+    const QFileInfo srcInfo(sourcePath);
+
+    forge::execution::BuildRequest req;
+    req.jobId = nextBuildJobId_++;
+    req.toolchain = buildOutputWidget_->selectedToolchain();
+    req.workspaceRoot = workspaceManager_.current().rootPath;
+    req.sourceFiles = {std::filesystem::path(sourcePath.toStdString())};
+    req.outputBinary =
+        std::filesystem::path("build") / (srcInfo.completeBaseName().toStdString() + "_debug");
+    req.cppStandard = buildOutputWidget_->selectedCppStandard();
+    req.debugSymbols = true;
+    req.extraFlags = {"-Wall", "-Wextra", "-O0"};
+
+    debuggerWidget_->clearLog();
+    debuggerWidget_->appendLog(QStringLiteral("Building debug target with symbols (-g -O0)..."));
+    bottomTabs_->setCurrentWidget(debuggerWidget_);
+    buildAction_->setEnabled(false);
+    updateDebuggerActionStates();
+    statusJobLabel_->setText(QStringLiteral("Debugger: Building..."));
+
+    forge::execution::BuildCallbacks callbacks;
+    callbacks.onCompilerOutput = [this](forge::execution::JobId, std::string_view chunk) {
+        const QString text = QString::fromUtf8(chunk.data(), static_cast<qsizetype>(chunk.size()));
+        QMetaObject::invokeMethod(
+            this, [this, text]() { debuggerWidget_->appendLog(text); }, Qt::QueuedConnection);
+    };
+    callbacks.onCompleted = [this](const forge::execution::BuildResult& result) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, result]() {
+                activeBuildJobId_ = 0;
+                buildAction_->setEnabled(true);
+                buildOutputWidget_->showBuildResult(result);
+                if (result.metadata.finalState == forge::execution::JobState::Completed) {
+                    lastBuiltExecutable_ = result.outputBinary;
+                    refreshExplorer();
+                    startDebugSessionForExecutable(result.outputBinary);
+                } else {
+                    debuggerWidget_->appendLog(QStringLiteral("Debug build failed."), true);
+                    statusJobLabel_->setText(QStringLiteral("Debugger: Build failed"));
+                    updateDebuggerActionStates();
+                }
+            },
+            Qt::QueuedConnection);
+    };
+
+    std::string errorOut;
+    if (!buildService_->startBuild(req, std::move(callbacks), errorOut)) {
+        buildAction_->setEnabled(true);
+        updateDebuggerActionStates();
+        debuggerWidget_->appendLog(QString::fromStdString(errorOut), true);
+        QMessageBox::warning(this, QStringLiteral("Debugger Build"),
+                             QString::fromStdString(errorOut));
+        return;
+    }
+    activeBuildJobId_ = req.jobId;
+    updateDebuggerActionStates();
+}
+
+void MainWindow::startDebugSessionForExecutable(const std::filesystem::path& executablePath) {
+    forge::debugger::DebugSessionConfig cfg;
+    cfg.executablePath = executablePath.string();
+    cfg.workingDirectory = workspaceManager_.current().rootPath.string();
+    for (auto& bp : breakpoints_) {
+        bp.gdbId = -1;
+        bp.status = forge::debugger::BreakpointStatus::Pending;
+        bp.message.clear();
+        cfg.initialBreakpoints.push_back(
+            forge::debugger::BreakpointSpec{bp.filePath, bp.line, bp.enabled});
+    }
+    debuggerWidget_->setBreakpoints(breakpoints_);
+    syncAllEditorBreakpointMarkers();
+
+    forge::debugger::DebuggerCallbacks cb;
+    cb.onStateChanged = [this](forge::debugger::DebuggerState next,
+                               forge::debugger::DebuggerState) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, next]() {
+                debuggerWidget_->setState(next);
+                updateDebuggerActionStates();
+                statusJobLabel_->setText(
+                    QStringLiteral("Debugger: %1")
+                        .arg(QString::fromUtf8(forge::debugger::toString(next))));
+                if (next == forge::debugger::DebuggerState::Ready &&
+                    debuggerAdapter_->isActive()) {
+                    std::string err;
+                    if (!debuggerAdapter_->runTarget(err)) {
+                        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+                    }
+                }
+            },
+            Qt::QueuedConnection);
+    };
+    cb.onOutput = [this](std::string_view stream, std::string_view text) {
+        const QString line = QStringLiteral("[%1] %2")
+                                 .arg(QString::fromUtf8(stream.data(), static_cast<qsizetype>(stream.size())))
+                                 .arg(QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size())));
+        QMetaObject::invokeMethod(
+            this, [this, line]() { debuggerWidget_->appendLog(line); }, Qt::QueuedConnection);
+    };
+    cb.onError = [this](const forge::debugger::DebuggerError& error) {
+        const QString msg = QString::fromStdString(error.message);
+        QMetaObject::invokeMethod(
+            this,
+            [this, msg]() {
+                debuggerWidget_->appendLog(msg, true);
+                statusBar()->showMessage(msg, 5000);
+            },
+            Qt::QueuedConnection);
+    };
+    cb.onBreakpointUpdated = [this](const forge::debugger::BreakpointInfo& updated) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, updated]() {
+                bool found = false;
+                for (auto& bp : breakpoints_) {
+                    if (bp.filePath == updated.filePath && bp.line == updated.line) {
+                        bp = updated;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    breakpoints_.push_back(updated);
+                }
+                debuggerWidget_->setBreakpoints(breakpoints_);
+                syncEditorBreakpointMarkers(QString::fromStdString(updated.filePath));
+            },
+            Qt::QueuedConnection);
+    };
+    cb.onLocationChanged = [this](const forge::debugger::DebugFrameLocation& loc) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, loc]() {
+                debuggerWidget_->setLocation(loc);
+                if (loc.line == 0 || loc.file.empty()) {
+                    clearAllExecutionLineMarkers();
+                } else {
+                    setExecutionLineInEditors(loc.file, loc.line);
+                }
+            },
+            Qt::QueuedConnection);
+    };
+    cb.onTargetTerminated = [this](const std::string& reason, int exitCode) {
+        const QString qReason = QString::fromStdString(reason);
+        const QString msg = QStringLiteral("Target terminated (%1, exit=%2)")
+                                .arg(qReason)
+                                .arg(exitCode);
+        const bool isCrashPause = qReason.startsWith(QStringLiteral("signal-received:"));
+        QMetaObject::invokeMethod(
+            this,
+            [this, msg, isCrashPause]() {
+                debuggerWidget_->appendLog(msg, isCrashPause);
+                statusBar()->showMessage(msg, 5000);
+                if (!isCrashPause) {
+                    clearAllExecutionLineMarkers();
+                    onStopDebugRequested();
+                }
+            },
+            Qt::QueuedConnection);
+    };
+    cb.onSessionEnded = [this](int exitCode, int termSignal) {
+        const QString msg = QStringLiteral("Debug session ended (exit=%1, signal=%2)")
+                                .arg(exitCode)
+                                .arg(termSignal);
+        QMetaObject::invokeMethod(
+            this,
+            [this, msg]() {
+                clearAllExecutionLineMarkers();
+                debuggerWidget_->setLocation(forge::debugger::DebugFrameLocation{});
+                debuggerWidget_->appendLog(msg);
+                updateDebuggerActionStates();
+            },
+            Qt::QueuedConnection);
+    };
+
+    std::string err;
+    if (!debuggerAdapter_->startSession(cfg, std::move(cb), err)) {
+        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+        QMessageBox::warning(this, QStringLiteral("Debugger"), QString::fromStdString(err));
+        updateDebuggerActionStates();
+    } else {
+        bottomTabs_->setCurrentWidget(debuggerWidget_);
+        updateDebuggerActionStates();
+    }
+}
+
+void MainWindow::onContinueDebugRequested() {
+    std::string err;
+    if (!debuggerAdapter_->continueExecution(err)) {
+        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+    }
+}
+
+void MainWindow::onPauseDebugRequested() {
+    std::string err;
+    if (!debuggerAdapter_->pauseExecution(err)) {
+        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+    }
+}
+
+void MainWindow::onStepOverRequested() {
+    std::string err;
+    if (!debuggerAdapter_->stepOver(err)) {
+        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+    }
+}
+
+void MainWindow::onStepIntoRequested() {
+    std::string err;
+    if (!debuggerAdapter_->stepInto(err)) {
+        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+    }
+}
+
+void MainWindow::onStepOutRequested() {
+    std::string err;
+    if (!debuggerAdapter_->stepOut(err)) {
+        debuggerWidget_->appendLog(QString::fromStdString(err), true);
+    }
+}
+
+void MainWindow::onStopDebugRequested() {
+    debuggerAdapter_->stopSession();
+    clearAllExecutionLineMarkers();
+    debuggerWidget_->setLocation(forge::debugger::DebugFrameLocation{});
+    updateDebuggerActionStates();
+}
+
+void MainWindow::onToggleBreakpointAtCursorRequested() {
+    const int tabIdx = editorTabs_->currentIndex();
+    auto* editor = editorAt(tabIdx);
+    if (editor == nullptr) {
+        return;
+    }
+    const QString filePath = editorTabs_->tabToolTip(tabIdx);
+    const int line = editor->cursorLine();
+    if (!filePath.isEmpty() && line > 0) {
+        toggleBreakpointAt(filePath, static_cast<quint32>(line));
+    }
+}
+
+void MainWindow::toggleBreakpointAt(const QString& filePath, quint32 line) {
+    if (filePath.isEmpty() || line == 0) {
+        return;
+    }
+    const std::string pathStr = filePath.toStdString();
+    for (auto it = breakpoints_.begin(); it != breakpoints_.end(); ++it) {
+        if (it->filePath == pathStr && it->line == line) {
+            breakpoints_.erase(it);
+            if (isDebuggingActive()) {
+                std::string err;
+                if (!debuggerAdapter_->removeBreakpoint(pathStr, line, err)) {
+                    debuggerWidget_->appendLog(QString::fromStdString(err), true);
+                }
+            }
+            debuggerWidget_->setBreakpoints(breakpoints_);
+            syncEditorBreakpointMarkers(filePath);
+            return;
+        }
+    }
+
+    forge::debugger::BreakpointInfo info;
+    info.filePath = pathStr;
+    info.line = line;
+    info.enabled = true;
+    info.status = forge::debugger::BreakpointStatus::Pending;
+    breakpoints_.push_back(info);
+
+    if (isDebuggingActive()) {
+        std::string err;
+        if (!debuggerAdapter_->addBreakpoint(
+                forge::debugger::BreakpointSpec{pathStr, line, true}, err)) {
+            debuggerWidget_->appendLog(QString::fromStdString(err), true);
+        }
+    }
+    debuggerWidget_->setBreakpoints(breakpoints_);
+    syncEditorBreakpointMarkers(filePath);
+}
+
+std::vector<forge::debugger::BreakpointInfo> MainWindow::breakpoints() const {
+    return breakpoints_;
+}
+
+void MainWindow::updateDebuggerActionStates() {
+    using State = forge::debugger::DebuggerState;
+    const State dbgState = debuggerAdapter_ ? debuggerAdapter_->state() : State::Idle;
+    const bool dbgActive = isDebuggingActive();
+    const bool paused = (dbgState == State::Paused);
+    const bool running = (dbgState == State::Running);
+
+    if (debugAction_) {
+        debugAction_->setText(paused ? QStringLiteral("Continue Debugging")
+                                     : QStringLiteral("Start / Continue Debugging"));
+        debugAction_->setEnabled(!dbgActive || paused);
+    }
+    if (debugPauseAction_) {
+        debugPauseAction_->setEnabled(running);
+    }
+    if (debugStepOverAction_) {
+        debugStepOverAction_->setEnabled(paused);
+    }
+    if (debugStepIntoAction_) {
+        debugStepIntoAction_->setEnabled(paused);
+    }
+    if (debugStepOutAction_) {
+        debugStepOutAction_->setEnabled(paused);
+    }
+    if (stopAction_) {
+        stopAction_->setEnabled(activeBuildJobId_ != 0 || activeExecutionJobId_ != 0 || dbgActive);
+    }
+}
+
+void MainWindow::syncEditorBreakpointMarkers(const QString& filePath) {
+    const int idx = findTabIndexForPath(filePath);
+    if (idx < 0) {
+        return;
+    }
+    auto* editor = editorAt(idx);
+    if (editor == nullptr) {
+        return;
+    }
+    editor->clearAllBreakpointMarkers();
+    const std::string targetPath = filePath.toStdString();
+    for (const auto& bp : breakpoints_) {
+        if (bp.filePath == targetPath) {
+            editor::BreakpointMarkerState markerState = editor::BreakpointMarkerState::Pending;
+            switch (bp.status) {
+            case forge::debugger::BreakpointStatus::Pending:
+                markerState = editor::BreakpointMarkerState::Pending;
+                break;
+            case forge::debugger::BreakpointStatus::Verified:
+                markerState = editor::BreakpointMarkerState::Verified;
+                break;
+            case forge::debugger::BreakpointStatus::Unresolved:
+                markerState = editor::BreakpointMarkerState::Unresolved;
+                break;
+            case forge::debugger::BreakpointStatus::Invalid:
+                markerState = editor::BreakpointMarkerState::Invalid;
+                break;
+            }
+            editor->setBreakpointMarker(static_cast<int>(bp.line), markerState);
+        }
+    }
+}
+
+void MainWindow::syncAllEditorBreakpointMarkers() {
+    for (int i = 0; i < editorTabs_->count(); ++i) {
+        if (editorAt(i) != nullptr) {
+            syncEditorBreakpointMarkers(editorTabs_->tabToolTip(i));
+        }
+    }
+}
+
+void MainWindow::clearAllExecutionLineMarkers() {
+    activeDebugFile_.clear();
+    activeDebugLine_ = 0;
+    for (int i = 0; i < editorTabs_->count(); ++i) {
+        if (auto* ed = editorAt(i)) {
+            ed->setExecutionLine(0);
+        }
+    }
+}
+
+void MainWindow::setExecutionLineInEditors(const std::string& filePath, std::uint32_t line) {
+    activeDebugFile_ = filePath;
+    activeDebugLine_ = line;
+    const QString qPath = QString::fromStdString(filePath);
+    const QFileInfo targetInfo(qPath);
+    const QString canonicalTarget = targetInfo.canonicalFilePath();
+
+    for (int i = 0; i < editorTabs_->count(); ++i) {
+        if (auto* ed = editorAt(i)) {
+            const QString tabPath = editorTabs_->tabToolTip(i);
+            const QFileInfo tabInfo(tabPath);
+            if (tabPath == qPath ||
+                (!canonicalTarget.isEmpty() && tabInfo.canonicalFilePath() == canonicalTarget)) {
+                editorTabs_->setCurrentIndex(i);
+                ed->setExecutionLine(static_cast<int>(line));
+            } else {
+                ed->setExecutionLine(0);
+            }
+        }
+    }
 }
 
 editor::IEditorView* MainWindow::currentEditor() const {
@@ -1131,12 +1632,20 @@ execution::RunOutputWidget* MainWindow::runOutputPanel() const noexcept {
     return runOutputWidget_;
 }
 
+debugger::DebuggerWidget* MainWindow::debuggerPanel() const noexcept {
+    return debuggerWidget_;
+}
+
 bool MainWindow::isBuildActive() const noexcept {
     return activeBuildJobId_ != 0;
 }
 
 bool MainWindow::isExecutionActive() const noexcept {
     return activeExecutionJobId_ != 0;
+}
+
+bool MainWindow::isDebuggingActive() const noexcept {
+    return debuggerAdapter_ && debuggerAdapter_->isActive();
 }
 
 const std::filesystem::path& MainWindow::lastBuiltExecutable() const noexcept {

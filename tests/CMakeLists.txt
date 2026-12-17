@@ -138,6 +138,8 @@ qt_add_executable(forge_ui_workflow_tests
     ui_workflow_test.cpp
     ${CMAKE_SOURCE_DIR}/src/app/MainWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/app/MainWindow.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/debugger/DebuggerWidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/debugger/DebuggerWidget.hpp
     ${CMAKE_SOURCE_DIR}/src/app/editor/FindReplaceBar.cpp
     ${CMAKE_SOURCE_DIR}/src/app/editor/FindReplaceBar.hpp
     ${CMAKE_SOURCE_DIR}/src/app/editor/IEditorView.hpp
@@ -167,6 +169,7 @@ target_link_libraries(forge_ui_workflow_tests PRIVATE
     forge_process
     forge_execution
     forge_terminal
+    forge_debugger
 )
 
 target_compile_features(forge_ui_workflow_tests PRIVATE cxx_std_20)

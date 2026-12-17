@@ -1,11 +1,13 @@
 #pragma once
 
+#include "debugger/IDebuggerAdapter.hpp"
 #include "execution/IBuildService.hpp"
 #include "execution/IExecutionService.hpp"
 #include "workspace/WorkspaceManager.hpp"
 
 #include <QMainWindow>
 #include <memory>
+#include <vector>
 
 class QAction;
 class QCloseEvent;
@@ -31,6 +33,10 @@ class BuildOutputWidget;
 class RunOutputWidget;
 } // namespace forge::app::execution
 
+namespace forge::app::debugger {
+class DebuggerWidget;
+} // namespace forge::app::debugger
+
 namespace forge::app {
 
 /// Main IDE desktop shell containing explorer, central editor, bottom panels, and status bar.
@@ -51,9 +57,13 @@ public:
     [[nodiscard]] editor::IEditorView* currentEditor() const;
     [[nodiscard]] execution::BuildOutputWidget* buildOutputPanel() const noexcept;
     [[nodiscard]] execution::RunOutputWidget* runOutputPanel() const noexcept;
+    [[nodiscard]] debugger::DebuggerWidget* debuggerPanel() const noexcept;
     [[nodiscard]] bool isBuildActive() const noexcept;
     [[nodiscard]] bool isExecutionActive() const noexcept;
+    [[nodiscard]] bool isDebuggingActive() const noexcept;
     [[nodiscard]] const std::filesystem::path& lastBuiltExecutable() const noexcept;
+    void toggleBreakpointAt(const QString& filePath, quint32 line);
+    [[nodiscard]] std::vector<forge::debugger::BreakpointInfo> breakpoints() const;
 
 public slots:
     void onBuildCurrentFileRequested();
@@ -62,6 +72,14 @@ public slots:
     void onRunBuiltExecutableRequested();
     void onStopExecutionRequested();
     void onStopAnyActiveJobRequested();
+    void onStartDebugRequested();
+    void onContinueDebugRequested();
+    void onPauseDebugRequested();
+    void onStepOverRequested();
+    void onStepIntoRequested();
+    void onStepOutRequested();
+    void onStopDebugRequested();
+    void onToggleBreakpointAtCursorRequested();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -97,14 +115,24 @@ private:
     void updateTabTitle(int index);
     [[nodiscard]] int findTabIndexForPath(const QString& filePath) const;
     [[nodiscard]] editor::IEditorView* editorAt(int index) const;
+    void startDebugSessionForExecutable(const std::filesystem::path& executablePath);
+    void updateDebuggerActionStates();
+    void syncEditorBreakpointMarkers(const QString& filePath);
+    void syncAllEditorBreakpointMarkers();
+    void clearAllExecutionLineMarkers();
+    void setExecutionLineInEditors(const std::string& filePath, std::uint32_t line);
 
     forge::workspace::WorkspaceManager workspaceManager_;
     std::unique_ptr<forge::execution::IBuildService> buildService_;
     std::unique_ptr<forge::execution::IExecutionService> executionService_;
+    std::unique_ptr<forge::debugger::IDebuggerAdapter> debuggerAdapter_;
     forge::execution::JobId nextBuildJobId_{1};
     forge::execution::JobId activeBuildJobId_{0};
     forge::execution::JobId activeExecutionJobId_{0};
     std::filesystem::path lastBuiltExecutable_;
+    std::vector<forge::debugger::BreakpointInfo> breakpoints_;
+    std::string activeDebugFile_;
+    std::uint32_t activeDebugLine_{0};
 
     QAction* newFileAction_{nullptr};
     QAction* newFolderAction_{nullptr};
@@ -113,6 +141,12 @@ private:
     QAction* buildAction_{nullptr};
     QAction* executeAction_{nullptr};
     QAction* stopAction_{nullptr};
+    QAction* debugAction_{nullptr};
+    QAction* debugPauseAction_{nullptr};
+    QAction* debugStepOverAction_{nullptr};
+    QAction* debugStepIntoAction_{nullptr};
+    QAction* debugStepOutAction_{nullptr};
+    QAction* toggleBreakpointAction_{nullptr};
 
     QDockWidget* explorerDock_{nullptr};
     QLabel* workspaceHeaderLabel_{nullptr};
@@ -127,6 +161,7 @@ private:
     terminal::TerminalPanel* terminalPanel_{nullptr};
     execution::BuildOutputWidget* buildOutputWidget_{nullptr};
     execution::RunOutputWidget* runOutputWidget_{nullptr};
+    debugger::DebuggerWidget* debuggerWidget_{nullptr};
 
     QLabel* statusWorkspaceLabel_{nullptr};
     QLabel* statusJobLabel_{nullptr};

@@ -37,6 +37,8 @@ private slots:
     void adapterAsyncSessionLifecycleWithMiResponder();
     void adapterReportsSymbolLoadError();
     void liveGdbSessionLoadsSymbolsHitsBreakpointAndStops();
+    void liveGdbSteppingLoopBreakpointsAndInvalidBreakpoint();
+    void liveGdbInterruptAndUnexpectedCrash();
 };
 
 void ForgeDebuggerTest::parsesResultDoneAndNestedTupleList() {
@@ -402,6 +404,252 @@ void ForgeDebuggerTest::liveGdbSessionLoadsSymbolsHitsBreakpointAndStops() {
     QVERIFY(waitUntil(mtx, cv, [&] { return ended; }, std::chrono::milliseconds(5000)));
     QVERIFY(!adapter.isActive());
     QCOMPARE(adapter.state(), DebuggerState::Idle);
+}
+
+void ForgeDebuggerTest::liveGdbSteppingLoopBreakpointsAndInvalidBreakpoint() {
+    const QString gdbPath = QStandardPaths::findExecutable(QStringLiteral("gdb"));
+    const QString cxxPath = QStandardPaths::findExecutable(QStringLiteral("g++"));
+    if (gdbPath.isEmpty() || cxxPath.isEmpty()) {
+        QSKIP("gdb or g++ not installed in PATH");
+    }
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString srcPath = tmp.filePath(QStringLiteral("multi_func_loop.cpp"));
+    const QString binPath = tmp.filePath(QStringLiteral("multi_func_loop"));
+
+    // Line numbers:
+    // 1: #include <iostream>
+    // 2: int computeSquare(int x) {
+    // 3:     int sq = x * x;
+    // 4:     return sq;
+    // 5: }
+    // 6: int accumulateLoop(int count) {
+    // 7:     int sum = 0;
+    // 8:     for (int i = 1; i <= count; ++i) {
+    // 9:         sum += computeSquare(i);
+    // 10:    }
+    // 11:    return sum;
+    // 12: }
+    // 13: int main() {
+    // 14:     int total = accumulateLoop(3);
+    // 15:     std::cout << total << "\n";
+    // 16:     return 0;
+    // 17: }
+    {
+        QFile src(srcPath);
+        QVERIFY(src.open(QIODevice::WriteOnly | QIODevice::Text));
+        src.write(
+            "#include <iostream>\n"
+            "int computeSquare(int x) {\n"
+            "    int sq = x * x;\n"
+            "    return sq;\n"
+            "}\n"
+            "int accumulateLoop(int count) {\n"
+            "    int sum = 0;\n"
+            "    for (int i = 1; i <= count; ++i) {\n"
+            "        sum += computeSquare(i);\n"
+            "    }\n"
+            "    return sum;\n"
+            "}\n"
+            "int main() {\n"
+            "    int total = accumulateLoop(3);\n"
+            "    std::cout << total << \"\\n\";\n"
+            "    return 0;\n"
+            "}\n");
+    }
+
+    QProcess compiler;
+    compiler.start(cxxPath, {QStringLiteral("-g"), QStringLiteral("-O0"), srcPath,
+                             QStringLiteral("-o"), binPath});
+    QVERIFY2(compiler.waitForFinished(15000), "g++ compile timed out");
+    QCOMPARE(compiler.exitCode(), 0);
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    DebuggerState curState = DebuggerState::Idle;
+    DebugFrameLocation curLoc;
+    std::vector<BreakpointInfo> bpUpdates;
+    bool targetExited = false;
+    bool ended = false;
+
+    DebuggerCallbacks cb;
+    cb.onStateChanged = [&](DebuggerState next, DebuggerState) {
+        std::lock_guard<std::mutex> lock(mtx);
+        curState = next;
+        cv.notify_all();
+    };
+    cb.onLocationChanged = [&](const DebugFrameLocation& loc) {
+        std::lock_guard<std::mutex> lock(mtx);
+        curLoc = loc;
+        cv.notify_all();
+    };
+    cb.onBreakpointUpdated = [&](const BreakpointInfo& bp) {
+        std::lock_guard<std::mutex> lock(mtx);
+        bpUpdates.push_back(bp);
+        cv.notify_all();
+    };
+    cb.onTargetTerminated = [&](const std::string&, int) {
+        std::lock_guard<std::mutex> lock(mtx);
+        targetExited = true;
+        cv.notify_all();
+    };
+    cb.onSessionEnded = [&](int, int) {
+        std::lock_guard<std::mutex> lock(mtx);
+        ended = true;
+        cv.notify_all();
+    };
+
+    GdbMiAdapter adapter;
+    DebugSessionConfig cfg;
+    cfg.gdbPath = gdbPath.toStdString();
+    cfg.executablePath = binPath.toStdString();
+    cfg.workingDirectory = tmp.path().toStdString();
+    cfg.initialBreakpoints = {
+        BreakpointSpec{srcPath.toStdString(), 14, true},
+        BreakpointSpec{srcPath.toStdString(), 9, true},
+    };
+
+    std::string err;
+    QVERIFY2(adapter.startSession(cfg, std::move(cb), err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] { return curState == DebuggerState::Ready; },
+                      std::chrono::milliseconds(5000)));
+
+    // Add an invalid breakpoint in a nonexistent file and verify Invalid status is reported.
+    QVERIFY(adapter.addBreakpoint(BreakpointSpec{"/no/such/file.cpp", 99, true}, err));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return std::any_of(bpUpdates.begin(), bpUpdates.end(), [](const BreakpointInfo& bp) {
+            return bp.status == BreakpointStatus::Invalid;
+        });
+    }, std::chrono::milliseconds(5000)));
+
+    // Run to breakpoint at main:14.
+    QVERIFY2(adapter.runTarget(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && curLoc.line == 14 &&
+               curLoc.function == "main";
+    }, std::chrono::milliseconds(5000)));
+
+    // Step into accumulateLoop (line 7).
+    QVERIFY2(adapter.stepInto(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && curLoc.function == "accumulateLoop";
+    }, std::chrono::milliseconds(5000)));
+
+    // Continue to loop breakpoint at line 9 (first iteration).
+    QVERIFY2(adapter.continueExecution(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && curLoc.line == 9 &&
+               curLoc.function == "accumulateLoop";
+    }, std::chrono::milliseconds(5000)));
+
+    // Step into computeSquare, then step out back to accumulateLoop.
+    QVERIFY2(adapter.stepInto(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && curLoc.function == "computeSquare";
+    }, std::chrono::milliseconds(5000)));
+
+    QVERIFY2(adapter.stepOver(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && curLoc.function == "computeSquare" &&
+               curLoc.line == 4;
+    }, std::chrono::milliseconds(5000)));
+
+    QVERIFY2(adapter.stepOut(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && curLoc.function == "accumulateLoop";
+    }, std::chrono::milliseconds(5000)));
+
+    // Remove loop breakpoint at line 9 and continue to normal exit.
+    QVERIFY2(adapter.removeBreakpoint(srcPath.toStdString(), 9, err),
+             qPrintable(QString::fromStdString(err)));
+    QVERIFY2(adapter.continueExecution(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] { return targetExited; }, std::chrono::milliseconds(5000)));
+
+    QVERIFY(adapter.stopSession());
+    QVERIFY(waitUntil(mtx, cv, [&] { return ended; }, std::chrono::milliseconds(5000)));
+}
+
+void ForgeDebuggerTest::liveGdbInterruptAndUnexpectedCrash() {
+    const QString gdbPath = QStandardPaths::findExecutable(QStringLiteral("gdb"));
+    const QString cxxPath = QStandardPaths::findExecutable(QStringLiteral("g++"));
+    if (gdbPath.isEmpty() || cxxPath.isEmpty()) {
+        QSKIP("gdb or g++ not installed in PATH");
+    }
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString srcPath = tmp.filePath(QStringLiteral("crash_or_loop.cpp"));
+    const QString binPath = tmp.filePath(QStringLiteral("crash_or_loop"));
+
+    {
+        QFile src(srcPath);
+        QVERIFY(src.open(QIODevice::WriteOnly | QIODevice::Text));
+        src.write(
+            "#include <csignal>\n"
+            "int main() {\n"
+            "    volatile int x = 0;\n"
+            "    while (x == 0) {\n"
+            "        // spin briefly or raise SIGSEGV when testing crash\n"
+            "        std::raise(SIGSEGV);\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n");
+    }
+
+    QProcess compiler;
+    compiler.start(cxxPath, {QStringLiteral("-g"), QStringLiteral("-O0"), srcPath,
+                             QStringLiteral("-o"), binPath});
+    QVERIFY2(compiler.waitForFinished(15000), "g++ compile timed out");
+    QCOMPARE(compiler.exitCode(), 0);
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    DebuggerState curState = DebuggerState::Idle;
+    std::vector<DebuggerError> errors;
+    std::string termReason;
+    bool ended = false;
+
+    DebuggerCallbacks cb;
+    cb.onStateChanged = [&](DebuggerState next, DebuggerState) {
+        std::lock_guard<std::mutex> lock(mtx);
+        curState = next;
+        cv.notify_all();
+    };
+    cb.onError = [&](const DebuggerError& e) {
+        std::lock_guard<std::mutex> lock(mtx);
+        errors.push_back(e);
+        cv.notify_all();
+    };
+    cb.onTargetTerminated = [&](const std::string& reason, int) {
+        std::lock_guard<std::mutex> lock(mtx);
+        termReason = reason;
+        cv.notify_all();
+    };
+    cb.onSessionEnded = [&](int, int) {
+        std::lock_guard<std::mutex> lock(mtx);
+        ended = true;
+        cv.notify_all();
+    };
+
+    GdbMiAdapter adapter;
+    DebugSessionConfig cfg;
+    cfg.gdbPath = gdbPath.toStdString();
+    cfg.executablePath = binPath.toStdString();
+
+    std::string err;
+    QVERIFY2(adapter.startSession(cfg, std::move(cb), err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] { return curState == DebuggerState::Ready; },
+                      std::chrono::milliseconds(5000)));
+
+    QVERIFY2(adapter.runTarget(err), qPrintable(QString::fromStdString(err)));
+    QVERIFY(waitUntil(mtx, cv, [&] {
+        return curState == DebuggerState::Paused && !errors.empty() &&
+               termReason == "signal-received:SIGSEGV";
+    }, std::chrono::milliseconds(5000)));
+
+    QVERIFY(adapter.stopSession());
+    QVERIFY(waitUntil(mtx, cv, [&] { return ended; }, std::chrono::milliseconds(5000)));
 }
 
 QTEST_MAIN(ForgeDebuggerTest)

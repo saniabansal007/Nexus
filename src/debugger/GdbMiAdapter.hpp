@@ -31,6 +31,16 @@ public:
     [[nodiscard]] bool loadSymbols(std::string_view executablePath,
                                    std::string& errorOut) override;
     [[nodiscard]] bool runTarget(std::string& errorOut) override;
+    [[nodiscard]] bool continueExecution(std::string& errorOut) override;
+    [[nodiscard]] bool pauseExecution(std::string& errorOut) override;
+    [[nodiscard]] bool stepOver(std::string& errorOut) override;
+    [[nodiscard]] bool stepInto(std::string& errorOut) override;
+    [[nodiscard]] bool stepOut(std::string& errorOut) override;
+    [[nodiscard]] bool addBreakpoint(const BreakpointSpec& breakpoint,
+                                     std::string& errorOut) override;
+    [[nodiscard]] bool removeBreakpoint(const std::string& filePath,
+                                        std::uint32_t line,
+                                        std::string& errorOut) override;
     bool stopSession() override;
     [[nodiscard]] bool sendRawCommand(std::string_view miCommand,
                                       std::uint64_t& tokenOut,
@@ -44,9 +54,19 @@ private:
         LoadSymbols,
         SetArgs,
         BreakInsert,
+        BreakDelete,
         ExecRun,
+        ExecContinue,
+        ExecInterrupt,
+        ExecStep,
         GdbExit,
         Raw
+    };
+
+    struct PendingCommand {
+        PendingKind kind{PendingKind::Raw};
+        BreakpointSpec breakpoint;
+        int gdbId{-1};
     };
 
     void readerLoop(std::stop_token stopToken, std::chrono::milliseconds stopTimeout);
@@ -54,7 +74,11 @@ private:
     void handleMiRecord(const MiRecord& record);
     void setState(DebuggerState nextState);
     bool sendCommandLocked(PendingKind kind, std::string_view commandBody,
-                           std::uint64_t& tokenOut, std::string& errorOut);
+                           std::uint64_t& tokenOut, std::string& errorOut,
+                           BreakpointSpec breakpoint = {}, int gdbId = -1);
+    bool sendExecutionControlCommand(PendingKind kind, std::string_view commandBody,
+                                     DebuggerState requiredState, const char* actionName,
+                                     std::string& errorOut);
     bool writeAllLocked(std::string_view data, std::string& errorOut);
     void closePipeFds() noexcept;
     void terminateAndReapChild(std::chrono::milliseconds waitTimeout,
@@ -63,7 +87,8 @@ private:
     mutable std::mutex stateMutex_;
     DebuggerState state_{DebuggerState::Idle};
     DebuggerCallbacks callbacks_;
-    std::unordered_map<std::uint64_t, PendingKind> pendingCommands_;
+    std::unordered_map<std::uint64_t, PendingCommand> pendingCommands_;
+    std::vector<BreakpointInfo> breakpoints_;
     std::uint64_t nextToken_{1};
 
     std::mutex writeMutex_;

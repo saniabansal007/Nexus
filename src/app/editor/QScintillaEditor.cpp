@@ -74,6 +74,12 @@ QScintillaEditor::QScintillaEditor(QWidget* parent) : IEditorView(parent) {
     });
     connect(sci_, &QsciScintilla::linesChanged, this,
             &QScintillaEditor::updateLineNumberMarginWidth);
+    connect(sci_, &QsciScintilla::marginClicked, this,
+            [this](int margin, int line, Qt::KeyboardModifiers) {
+                if (margin == 1) {
+                    emit breakpointToggleRequested(line + 1);
+                }
+            });
 }
 
 void QScintillaEditor::applyBaseAppearance() {
@@ -102,6 +108,39 @@ void QScintillaEditor::applyBaseAppearance() {
     sci_->setMarginsForegroundColor(QColor(0x6c, 0x73, 0x80));
     sci_->setMarginsFont(font);
     updateLineNumberMarginWidth();
+
+    // Breakpoint & execution marker margin (Margin 1).
+    sci_->setMarginType(1, QsciScintilla::SymbolMargin);
+    sci_->setMarginWidth(1, 18);
+    sci_->setMarginSensitivity(1, true);
+
+    bpVerifiedMarker_ = sci_->markerDefine(QsciScintilla::Circle);
+    sci_->setMarkerForegroundColor(QColor(0xe0, 0x6c, 0x75), bpVerifiedMarker_);
+    sci_->setMarkerBackgroundColor(QColor(0xe0, 0x6c, 0x75), bpVerifiedMarker_);
+
+    bpPendingMarker_ = sci_->markerDefine(QsciScintilla::Circle);
+    sci_->setMarkerForegroundColor(QColor(0xe5, 0xc0, 0x7b), bpPendingMarker_);
+    sci_->setMarkerBackgroundColor(QColor(0x5a, 0x4a, 0x2a), bpPendingMarker_);
+
+    bpUnresolvedMarker_ = sci_->markerDefine(QsciScintilla::Circle);
+    sci_->setMarkerForegroundColor(QColor(0x7f, 0x84, 0x8e), bpUnresolvedMarker_);
+    sci_->setMarkerBackgroundColor(QColor(0x3a, 0x3f, 0x4b), bpUnresolvedMarker_);
+
+    bpInvalidMarker_ = sci_->markerDefine(QsciScintilla::Minus);
+    sci_->setMarkerForegroundColor(QColor(0xbe, 0x50, 0x46), bpInvalidMarker_);
+    sci_->setMarkerBackgroundColor(QColor(0x4a, 0x23, 0x26), bpInvalidMarker_);
+
+    execArrowMarker_ = sci_->markerDefine(QsciScintilla::RightArrow);
+    sci_->setMarkerForegroundColor(QColor(0x98, 0xc3, 0x79), execArrowMarker_);
+    sci_->setMarkerBackgroundColor(QColor(0x2c, 0x4f, 0x3a), execArrowMarker_);
+
+    execLineBgMarker_ = sci_->markerDefine(QsciScintilla::Background);
+    sci_->setMarkerBackgroundColor(QColor(0x27, 0x3b, 0x30), execLineBgMarker_);
+
+    const int marginMask = (1 << bpVerifiedMarker_) | (1 << bpPendingMarker_) |
+                           (1 << bpUnresolvedMarker_) | (1 << bpInvalidMarker_) |
+                           (1 << execArrowMarker_);
+    sci_->setMarginMarkerMask(1, marginMask);
 
     // Indentation support.
     sci_->setIndentationsUseTabs(false);
@@ -236,6 +275,76 @@ int QScintillaEditor::replaceAll(const QString& query, const QString& replacemen
 }
 
 void QScintillaEditor::focusEditor() {
+    sci_->setFocus();
+}
+
+void QScintillaEditor::setBreakpointMarker(int line, BreakpointMarkerState state) {
+    if (line <= 0) {
+        return;
+    }
+    clearBreakpointMarker(line);
+    const int zeroLine = line - 1;
+    int markerId = bpPendingMarker_;
+    switch (state) {
+    case BreakpointMarkerState::Pending:
+        markerId = bpPendingMarker_;
+        break;
+    case BreakpointMarkerState::Verified:
+        markerId = bpVerifiedMarker_;
+        break;
+    case BreakpointMarkerState::Unresolved:
+        markerId = bpUnresolvedMarker_;
+        break;
+    case BreakpointMarkerState::Invalid:
+        markerId = bpInvalidMarker_;
+        break;
+    }
+    if (markerId >= 0) {
+        sci_->markerAdd(zeroLine, markerId);
+    }
+}
+
+void QScintillaEditor::clearBreakpointMarker(int line) {
+    if (line <= 0) {
+        return;
+    }
+    const int zeroLine = line - 1;
+    sci_->markerDelete(zeroLine, bpPendingMarker_);
+    sci_->markerDelete(zeroLine, bpVerifiedMarker_);
+    sci_->markerDelete(zeroLine, bpUnresolvedMarker_);
+    sci_->markerDelete(zeroLine, bpInvalidMarker_);
+}
+
+void QScintillaEditor::clearAllBreakpointMarkers() {
+    sci_->markerDeleteAll(bpPendingMarker_);
+    sci_->markerDeleteAll(bpVerifiedMarker_);
+    sci_->markerDeleteAll(bpUnresolvedMarker_);
+    sci_->markerDeleteAll(bpInvalidMarker_);
+}
+
+void QScintillaEditor::setExecutionLine(int line) {
+    if (currentExecLine_ > 0) {
+        sci_->markerDelete(currentExecLine_ - 1, execArrowMarker_);
+        sci_->markerDelete(currentExecLine_ - 1, execLineBgMarker_);
+        currentExecLine_ = -1;
+    }
+    if (line > 0) {
+        const int zeroLine = line - 1;
+        sci_->markerAdd(zeroLine, execArrowMarker_);
+        sci_->markerAdd(zeroLine, execLineBgMarker_);
+        sci_->setCursorPosition(zeroLine, 0);
+        sci_->ensureLineVisible(zeroLine);
+        currentExecLine_ = line;
+    }
+}
+
+void QScintillaEditor::navigateToLine(int line) {
+    if (line <= 0) {
+        return;
+    }
+    const int zeroLine = line - 1;
+    sci_->setCursorPosition(zeroLine, 0);
+    sci_->ensureLineVisible(zeroLine);
     sci_->setFocus();
 }
 

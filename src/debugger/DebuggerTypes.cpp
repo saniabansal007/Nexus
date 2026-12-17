@@ -2,6 +2,20 @@
 
 namespace forge::debugger {
 
+const char* toString(BreakpointStatus status) noexcept {
+    switch (status) {
+    case BreakpointStatus::Pending:
+        return "Pending";
+    case BreakpointStatus::Verified:
+        return "Verified";
+    case BreakpointStatus::Unresolved:
+        return "Unresolved";
+    case BreakpointStatus::Invalid:
+        return "Invalid";
+    }
+    return "Unknown";
+}
+
 const char* toString(DebuggerState state) noexcept {
     switch (state) {
     case DebuggerState::Idle:

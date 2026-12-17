@@ -8,6 +8,8 @@ qt_add_executable(forge_app
     MainWindow.hpp
     Theme.cpp
     Theme.hpp
+    debugger/DebuggerWidget.cpp
+    debugger/DebuggerWidget.hpp
     editor/FindReplaceBar.cpp
     editor/FindReplaceBar.hpp
     editor/IEditorView.hpp

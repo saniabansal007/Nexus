@@ -34,6 +34,12 @@ public:
 
     void focusEditor() override;
 
+    void setBreakpointMarker(int line, BreakpointMarkerState state) override;
+    void clearBreakpointMarker(int line) override;
+    void clearAllBreakpointMarkers() override;
+    void setExecutionLine(int line) override;
+    void navigateToLine(int line) override;
+
     /// Exposed for unit tests inspecting QScintilla configuration.
     [[nodiscard]] QsciScintilla* rawScintilla() const noexcept;
 
@@ -42,6 +48,13 @@ private:
     void updateLineNumberMarginWidth();
 
     QsciScintilla* sci_{nullptr};
+    int bpPendingMarker_{-1};
+    int bpVerifiedMarker_{-1};
+    int bpUnresolvedMarker_{-1};
+    int bpInvalidMarker_{-1};
+    int execArrowMarker_{-1};
+    int execLineBgMarker_{-1};
+    int currentExecLine_{-1};
     QString lastSearchQuery_;
     bool lastSearchCaseSensitive_{false};
 };

@@ -202,6 +202,7 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
         std::lock_guard<std::mutex> stateLock(stateMutex_);
         callbacks_ = std::move(callbacks);
         pendingCommands_.clear();
+        breakpoints_.clear();
         nextToken_ = 1;
     }
 
@@ -234,15 +235,7 @@ bool GdbMiAdapter::startSession(const DebugSessionConfig& config,
     }
 
     for (const auto& bp : config.initialBreakpoints) {
-        std::string bpCmd = "-break-insert";
-        if (!bp.enabled) {
-            bpCmd += " -d";
-        }
-        bpCmd.push_back(' ');
-        bpCmd += GdbMiParser::quoteCString(bp.filePath + ":" + std::to_string(bp.line));
-        std::uint64_t tok = 0;
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        if (!sendCommandLocked(PendingKind::BreakInsert, bpCmd, tok, errorOut)) {
+        if (!addBreakpoint(bp, errorOut)) {
             return false;
         }
     }
@@ -282,6 +275,114 @@ bool GdbMiAdapter::runTarget(std::string& errorOut) {
     std::uint64_t tok = 0;
     std::lock_guard<std::mutex> lock(stateMutex_);
     return sendCommandLocked(PendingKind::ExecRun, "-exec-run", tok, errorOut);
+}
+
+bool GdbMiAdapter::sendExecutionControlCommand(PendingKind kind, std::string_view commandBody,
+                                               DebuggerState requiredState, const char* actionName,
+                                               std::string& errorOut) {
+    errorOut.clear();
+    if (!isActive()) {
+        errorOut = std::string("Cannot ") + actionName + ": no active debug session.";
+        return false;
+    }
+    std::uint64_t tok = 0;
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (state_ != requiredState) {
+        errorOut = std::string("Cannot ") + actionName + " while debugger is in state " +
+                   toString(state_) + ".";
+        return false;
+    }
+    return sendCommandLocked(kind, commandBody, tok, errorOut);
+}
+
+bool GdbMiAdapter::continueExecution(std::string& errorOut) {
+    return sendExecutionControlCommand(PendingKind::ExecContinue, "-exec-continue",
+                                       DebuggerState::Paused, "continue", errorOut);
+}
+
+bool GdbMiAdapter::pauseExecution(std::string& errorOut) {
+    errorOut.clear();
+    if (!isActive()) {
+        errorOut = "Cannot pause: no active debug session.";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (state_ != DebuggerState::Running) {
+            errorOut = std::string("Cannot pause while debugger is in state ") +
+                       toString(state_) + ".";
+            return false;
+        }
+        std::uint64_t tok = 0;
+        if (!sendCommandLocked(PendingKind::ExecInterrupt, "-exec-interrupt", tok, errorOut)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GdbMiAdapter::stepOver(std::string& errorOut) {
+    return sendExecutionControlCommand(PendingKind::ExecStep, "-exec-next",
+                                       DebuggerState::Paused, "step over", errorOut);
+}
+
+bool GdbMiAdapter::stepInto(std::string& errorOut) {
+    return sendExecutionControlCommand(PendingKind::ExecStep, "-exec-step",
+                                       DebuggerState::Paused, "step into", errorOut);
+}
+
+bool GdbMiAdapter::stepOut(std::string& errorOut) {
+    return sendExecutionControlCommand(PendingKind::ExecStep, "-exec-finish",
+                                       DebuggerState::Paused, "step out", errorOut);
+}
+
+bool GdbMiAdapter::addBreakpoint(const BreakpointSpec& breakpoint, std::string& errorOut) {
+    errorOut.clear();
+    if (!isActive()) {
+        errorOut = "Cannot add breakpoint: no active debug session.";
+        return false;
+    }
+    if (breakpoint.filePath.empty() || breakpoint.line == 0) {
+        errorOut = "Invalid breakpoint location.";
+        return false;
+    }
+
+    std::string bpCmd = "-break-insert";
+    if (!breakpoint.enabled) {
+        bpCmd += " -d";
+    }
+    bpCmd.push_back(' ');
+    bpCmd += GdbMiParser::quoteCString(breakpoint.filePath + ":" + std::to_string(breakpoint.line));
+
+    std::uint64_t tok = 0;
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return sendCommandLocked(PendingKind::BreakInsert, bpCmd, tok, errorOut, breakpoint);
+}
+
+bool GdbMiAdapter::removeBreakpoint(const std::string& filePath, std::uint32_t line,
+                                    std::string& errorOut) {
+    errorOut.clear();
+    if (!isActive()) {
+        errorOut = "Cannot remove breakpoint: no active debug session.";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    for (auto it = breakpoints_.begin(); it != breakpoints_.end(); ++it) {
+        if (it->filePath == filePath && it->line == line) {
+            if (it->gdbId < 0) {
+                breakpoints_.erase(it);
+                return true;
+            }
+            const int gdbId = it->gdbId;
+            breakpoints_.erase(it);
+            std::uint64_t tok = 0;
+            return sendCommandLocked(PendingKind::BreakDelete,
+                                     "-break-delete " + std::to_string(gdbId),
+                                     tok, errorOut, BreakpointSpec{filePath, line, true}, gdbId);
+        }
+    }
+    return true;
 }
 
 bool GdbMiAdapter::stopSession() {
@@ -337,9 +438,10 @@ bool GdbMiAdapter::isActive() const noexcept {
 }
 
 bool GdbMiAdapter::sendCommandLocked(PendingKind kind, std::string_view commandBody,
-                                     std::uint64_t& tokenOut, std::string& errorOut) {
+                                     std::uint64_t& tokenOut, std::string& errorOut,
+                                     BreakpointSpec breakpoint, int gdbId) {
     tokenOut = nextToken_++;
-    pendingCommands_[tokenOut] = kind;
+    pendingCommands_[tokenOut] = PendingCommand{kind, std::move(breakpoint), gdbId};
     const std::string line = std::to_string(tokenOut) + std::string(commandBody) + "\n";
     if (!writeAllLocked(line, errorOut)) {
         pendingCommands_.erase(tokenOut);
@@ -494,16 +596,30 @@ void GdbMiAdapter::readerLoop(std::stop_token stopToken, std::chrono::millisecon
     closePipeFds();
     active_.store(false);
 
-    DebuggerState finalState = state();
-    if (finalState != DebuggerState::Error) {
-        setState(DebuggerState::Idle);
-    }
-
     DebuggerCallbacks cb;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         cb = callbacks_;
     }
+
+    if (cb.onLocationChanged) {
+        cb.onLocationChanged(DebugFrameLocation{});
+    }
+
+    const bool unexpectedTermination =
+        !stopRequested_.load() && (exitCode != 0 || termSignal != 0);
+    if (unexpectedTermination) {
+        setState(DebuggerState::Error);
+        if (cb.onError) {
+            cb.onError(DebuggerError{
+                "GDB terminated unexpectedly (exitCode=" + std::to_string(exitCode) +
+                    ", signal=" + std::to_string(termSignal) + ").",
+                "gdb-unexpected-exit"});
+        }
+    } else if (state() != DebuggerState::Error) {
+        setState(DebuggerState::Idle);
+    }
+
     if (cb.onSessionEnded) {
         cb.onSessionEnded(exitCode, termSignal);
     }
@@ -538,14 +654,14 @@ void GdbMiAdapter::handleStdoutLine(std::string_view line) {
 
 void GdbMiAdapter::handleMiRecord(const MiRecord& record) {
     DebuggerCallbacks cb;
-    std::optional<PendingKind> pendingKind;
+    std::optional<PendingCommand> pendingCmd;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         cb = callbacks_;
         if (record.kind == MiRecordKind::Result && record.token.has_value()) {
             auto it = pendingCommands_.find(*record.token);
             if (it != pendingCommands_.end()) {
-                pendingKind = it->second;
+                pendingCmd = it->second;
                 pendingCommands_.erase(it);
             }
         }
@@ -563,13 +679,54 @@ void GdbMiAdapter::handleMiRecord(const MiRecord& record) {
         cb.onMiRecord(record);
     }
 
+    const std::optional<PendingKind> pendingKind =
+        pendingCmd ? std::optional<PendingKind>(pendingCmd->kind) : std::nullopt;
+
     if (record.kind == MiRecordKind::Result) {
         if (record.recordClass == "done") {
             if (pendingKind == PendingKind::LoadSymbols) {
                 setState(DebuggerState::Ready);
+            } else if (pendingKind == PendingKind::BreakInsert && pendingCmd) {
+                BreakpointInfo info;
+                info.filePath = pendingCmd->breakpoint.filePath;
+                info.line = pendingCmd->breakpoint.line;
+                info.enabled = pendingCmd->breakpoint.enabled;
+                if (const MiValue* bkpt = record.findResult("bkpt")) {
+                    if (const auto numStr = bkpt->getStringField("number")) {
+                        info.gdbId = std::atoi(numStr->c_str());
+                    }
+                    if (const auto lineStr = bkpt->getStringField("line")) {
+                        const int resolved = std::atoi(lineStr->c_str());
+                        if (resolved > 0) {
+                            info.line = static_cast<std::uint32_t>(resolved);
+                        }
+                    }
+                    const auto pending = bkpt->getStringField("pending");
+                    const auto addr = bkpt->getStringField("addr");
+                    if (pending.has_value() || (addr && *addr == "<PENDING>")) {
+                        info.status = BreakpointStatus::Unresolved;
+                        info.message = "Pending / unresolved breakpoint location";
+                    } else {
+                        info.status = BreakpointStatus::Verified;
+                        info.message = "Verified";
+                    }
+                } else {
+                    info.status = BreakpointStatus::Verified;
+                    info.message = "Verified";
+                }
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    breakpoints_.push_back(info);
+                }
+                if (cb.onBreakpointUpdated) {
+                    cb.onBreakpointUpdated(info);
+                }
             }
         } else if (record.recordClass == "running") {
             setState(DebuggerState::Running);
+            if (cb.onLocationChanged) {
+                cb.onLocationChanged(DebugFrameLocation{});
+            }
         } else if (record.recordClass == "exit") {
             stopRequested_.store(true);
             setState(DebuggerState::Stopping);
@@ -578,6 +735,16 @@ void GdbMiAdapter::handleMiRecord(const MiRecord& record) {
             const std::string code = record.getStringResult("code").value_or("");
             if (pendingKind == PendingKind::LoadSymbols) {
                 setState(DebuggerState::Error);
+            } else if (pendingKind == PendingKind::BreakInsert && pendingCmd) {
+                BreakpointInfo info;
+                info.filePath = pendingCmd->breakpoint.filePath;
+                info.line = pendingCmd->breakpoint.line;
+                info.enabled = pendingCmd->breakpoint.enabled;
+                info.status = BreakpointStatus::Invalid;
+                info.message = msg;
+                if (cb.onBreakpointUpdated) {
+                    cb.onBreakpointUpdated(info);
+                }
             }
             if (cb.onError) {
                 cb.onError(DebuggerError{msg, code});
@@ -586,12 +753,54 @@ void GdbMiAdapter::handleMiRecord(const MiRecord& record) {
     } else if (record.kind == MiRecordKind::ExecAsync) {
         if (record.recordClass == "running") {
             setState(DebuggerState::Running);
+            if (cb.onLocationChanged) {
+                cb.onLocationChanged(DebugFrameLocation{});
+            }
         } else if (record.recordClass == "stopped") {
             const auto reason = record.getStringResult("reason");
             if (reason && (*reason == "exited-normally" || *reason == "exited" ||
                            *reason == "exited-signalled")) {
+                if (cb.onLocationChanged) {
+                    cb.onLocationChanged(DebugFrameLocation{});
+                }
+                int exitCode = 0;
+                if (const auto codeStr = record.getStringResult("exit-code")) {
+                    exitCode = static_cast<int>(std::strtol(codeStr->c_str(), nullptr, 0));
+                }
+                if (cb.onTargetTerminated) {
+                    cb.onTargetTerminated(*reason, exitCode);
+                }
                 setState(DebuggerState::Ready);
             } else {
+                DebugFrameLocation loc;
+                if (const MiValue* frame = record.findResult("frame")) {
+                    loc.file = frame->getStringField("fullname")
+                                   .value_or(frame->getStringField("file").value_or(""));
+                    if (const auto lineStr = frame->getStringField("line")) {
+                        loc.line = static_cast<std::uint32_t>(std::atoi(lineStr->c_str()));
+                    }
+                    loc.function = frame->getStringField("func").value_or("");
+                    loc.address = frame->getStringField("addr").value_or("");
+                }
+                if (cb.onLocationChanged) {
+                    cb.onLocationChanged(loc);
+                }
+                if (reason && *reason == "signal-received") {
+                    const std::string sigName =
+                        record.getStringResult("signal-name").value_or("SIGNAL");
+                    const std::string sigMean =
+                        record.getStringResult("signal-meaning").value_or("Signal received");
+                    if (sigName != "SIGINT") {
+                        if (cb.onError) {
+                            cb.onError(DebuggerError{
+                                "Target received " + sigName + " (" + sigMean + ")",
+                                sigName});
+                        }
+                        if (cb.onTargetTerminated) {
+                            cb.onTargetTerminated("signal-received:" + sigName, -1);
+                        }
+                    }
+                }
                 setState(DebuggerState::Paused);
             }
         }

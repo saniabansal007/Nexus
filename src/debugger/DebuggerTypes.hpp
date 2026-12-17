@@ -18,6 +18,34 @@ struct BreakpointSpec {
     bool enabled{true};
 };
 
+/// Resolution status of a debugger breakpoint.
+enum class BreakpointStatus {
+    Pending,
+    Verified,
+    Unresolved,
+    Invalid
+};
+
+[[nodiscard]] const char* toString(BreakpointStatus status) noexcept;
+
+/// Runtime status of a tracked breakpoint.
+struct BreakpointInfo {
+    std::string filePath;
+    std::uint32_t line{1};
+    bool enabled{true};
+    int gdbId{-1};
+    BreakpointStatus status{BreakpointStatus::Pending};
+    std::string message;
+};
+
+/// Source location reported when the target pauses.
+struct DebugFrameLocation {
+    std::string file;
+    std::uint32_t line{0};
+    std::string function;
+    std::string address;
+};
+
 /// High-level lifecycle states of an asynchronous debugger session.
 enum class DebuggerState {
     Idle,
@@ -96,6 +124,9 @@ struct DebuggerCallbacks {
     std::function<void(const MiRecord& record)> onMiRecord;
     std::function<void(std::string_view stream, std::string_view text)> onOutput;
     std::function<void(const DebuggerError& error)> onError;
+    std::function<void(const BreakpointInfo& breakpoint)> onBreakpointUpdated;
+    std::function<void(const DebugFrameLocation& location)> onLocationChanged;
+    std::function<void(const std::string& reason, int exitCode)> onTargetTerminated;
     std::function<void(int exitCode, int termSignal)> onSessionEnded;
 };
 

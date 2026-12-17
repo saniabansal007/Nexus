@@ -5,6 +5,13 @@
 
 namespace forge::app::editor {
 
+enum class BreakpointMarkerState {
+    Pending,
+    Verified,
+    Unresolved,
+    Invalid
+};
+
 /// Abstract code editor widget interface so the underlying editor backend (e.g. QScintilla2)
 /// can be swapped without modifying MainWindow or other IDE modules.
 class IEditorView : public QWidget {
@@ -33,9 +40,16 @@ public:
 
     virtual void focusEditor() = 0;
 
+    virtual void setBreakpointMarker(int line, BreakpointMarkerState state) = 0;
+    virtual void clearBreakpointMarker(int line) = 0;
+    virtual void clearAllBreakpointMarkers() = 0;
+    virtual void setExecutionLine(int line) = 0;
+    virtual void navigateToLine(int line) = 0;
+
 signals:
     void modificationChanged(bool modified);
     void cursorPositionChanged(int line, int column);
+    void breakpointToggleRequested(int line);
 };
 
 } // namespace forge::app::editor
