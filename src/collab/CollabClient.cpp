@@ -153,12 +153,45 @@ void CollabClient::sendPresence(const CursorPresence& presence) {
     }.dump());
 }
 
+void CollabClient::sendFileOp(FileOpKind kind,
+                              const std::string& path,
+                              const std::string& newPath,
+                              std::optional<std::uint64_t> expectedVersion) {
+    if (!authenticated_) {
+        return;
+    }
+    nlohmann::json j{
+        {"type", "FILE_OP_REQUEST"},
+        {"kind", toString(kind)},
+        {"path", path},
+        {"newPath", newPath}
+    };
+    if (expectedVersion.has_value()) {
+        j["expectedVersion"] = *expectedVersion;
+    }
+    sendJson(j.dump());
+}
+
+void CollabClient::sendActiveFile(const std::string& docId) {
+    if (!authenticated_) {
+        return;
+    }
+    sendJson(nlohmann::json{
+        {"type", "ACTIVE_FILE_UPDATE"},
+        {"docId", docId}
+    }.dump());
+}
+
 bool CollabClient::isAuthenticated() const noexcept {
     return authenticated_;
 }
 
 std::string CollabClient::userId() const {
     return userId_;
+}
+
+std::string CollabClient::colorHex() const {
+    return colorHex_;
 }
 
 ParticipantRole CollabClient::role() const noexcept {
@@ -173,6 +206,24 @@ std::string CollabClient::documentText(const std::string& docId) const {
 std::shared_ptr<CrdtDocument> CollabClient::document(const std::string& docId) const {
     auto it = docs_.find(docId);
     return it == docs_.end() ? nullptr : it->second;
+}
+
+std::vector<CollabUser> CollabClient::members() const {
+    std::vector<CollabUser> out;
+    out.reserve(members_.size());
+    for (const auto& [_, u] : members_) {
+        out.push_back(u);
+    }
+    return out;
+}
+
+std::vector<FileManifestEntry> CollabClient::manifest() const {
+    std::vector<FileManifestEntry> out;
+    out.reserve(manifest_.size());
+    for (const auto& [_, e] : manifest_) {
+        out.push_back(e);
+    }
+    return out;
 }
 
 void CollabClient::onConnected() {
@@ -217,9 +268,43 @@ void CollabClient::onTextMessageReceived(const QString& message) {
     if (type == "AUTH_OK") {
         authenticated_ = true;
         userId_ = j.value("userId", std::string{});
+        colorHex_ = j.value("colorHex", std::string{"#61afef"});
         const std::string roleStr = j.value("role", std::string{"viewer"});
         role_ = parseRole(roleStr).value_or(ParticipantRole::Viewer);
+
+        members_.clear();
+        if (j.contains("members") && j["members"].is_array()) {
+            for (const auto& m : j["members"]) {
+                CollabUser u;
+                u.userId = m.value("userId", std::string{});
+                u.displayName = m.value("displayName", std::string{});
+                u.role = parseRole(m.value("role", std::string{"viewer"})).value_or(ParticipantRole::Viewer);
+                u.connected = m.value("connected", true);
+                u.colorHex = m.value("colorHex", std::string{"#61afef"});
+                u.activeDocId = m.value("activeDocId", std::string{});
+                if (!u.userId.empty()) {
+                    members_[u.userId] = u;
+                }
+            }
+        }
+
+        manifest_.clear();
+        if (j.contains("manifest") && j["manifest"].is_array()) {
+            for (const auto& e : j["manifest"]) {
+                FileManifestEntry entry;
+                entry.docId = e.value("docId", std::string{});
+                entry.path = e.value("path", std::string{});
+                entry.isDirectory = e.value("isDirectory", false);
+                entry.version = e.value("version", std::uint64_t{1});
+                if (!entry.path.empty()) {
+                    manifest_[entry.path] = entry;
+                }
+            }
+        }
+
         emit authenticated(QString::fromStdString(userId_), QString::fromStdString(roleStr));
+        emit membersUpdated(members());
+        emit manifestSynced(manifest());
 
         // Re-sync any previously opened documents (reconnect recovery).
         for (const auto& [docId, doc] : docs_) {
@@ -299,6 +384,7 @@ void CollabClient::onTextMessageReceived(const QString& message) {
         CursorPresence pres;
         pres.userId = j.value("userId", std::string{});
         pres.displayName = j.value("displayName", std::string{});
+        pres.colorHex = j.value("colorHex", std::string{"#61afef"});
         pres.docId = j.value("docId", std::string{});
         pres.line = j.value("line", 1);
         pres.column = j.value("column", 1);
@@ -306,20 +392,86 @@ void CollabClient::onTextMessageReceived(const QString& message) {
         pres.selStartColumn = j.value("selStartColumn", pres.column);
         pres.selEndLine = j.value("selEndLine", pres.line);
         pres.selEndColumn = j.value("selEndColumn", pres.column);
+        if (auto mIt = members_.find(pres.userId); mIt != members_.end()) {
+            mIt->second.activeDocId = pres.docId;
+            emit membersUpdated(members());
+        }
         emit presenceUpdated(pres);
         return;
     }
 
+    if (type == "FILE_OP_COMMITTED") {
+        CollabFileOp op;
+        op.seq = j.value("seq", std::uint64_t{0});
+        op.kind = parseFileOpKind(j.value("kind", std::string{"create_file"}))
+                      .value_or(FileOpKind::CreateFile);
+        op.docId = j.value("docId", std::string{});
+        op.path = j.value("path", std::string{});
+        op.newPath = j.value("newPath", std::string{});
+        op.version = j.value("version", std::uint64_t{1});
+        op.authorUserId = j.value("authorUserId", std::string{});
+
+        if (op.kind == FileOpKind::CreateFile || op.kind == FileOpKind::CreateDir) {
+            manifest_[op.path] =
+                FileManifestEntry{op.docId, op.path, op.kind == FileOpKind::CreateDir, op.version};
+        } else if (op.kind == FileOpKind::Rename) {
+            manifest_.erase(op.path);
+            manifest_[op.newPath] = FileManifestEntry{op.docId, op.newPath, false, op.version};
+            if (auto docIt = docs_.find(op.path); docIt != docs_.end()) {
+                auto doc = docIt->second;
+                docs_.erase(docIt);
+                docs_[op.newPath] = std::move(doc);
+            }
+        } else if (op.kind == FileOpKind::Delete) {
+            manifest_.erase(op.path);
+        }
+        emit fileOpCommitted(op);
+        return;
+    }
+
+    if (type == "ACTIVE_FILE_CHANGED") {
+        const std::string uid = j.value("userId", std::string{});
+        const std::string name = j.value("displayName", std::string{});
+        const std::string color = j.value("colorHex", std::string{"#61afef"});
+        const std::string docId = j.value("docId", std::string{});
+        if (auto mIt = members_.find(uid); mIt != members_.end()) {
+            mIt->second.activeDocId = docId;
+            emit membersUpdated(members());
+        }
+        emit activeFileChanged(QString::fromStdString(uid), QString::fromStdString(name),
+                               QString::fromStdString(color), QString::fromStdString(docId));
+        return;
+    }
+
     if (type == "PEER_JOINED") {
-        emit peerJoined(QString::fromStdString(j.value("userId", std::string{})),
-                        QString::fromStdString(j.value("displayName", std::string{})),
-                        QString::fromStdString(j.value("role", std::string{})));
+        const std::string uid = j.value("userId", std::string{});
+        const std::string name = j.value("displayName", std::string{});
+        const std::string roleStr = j.value("role", std::string{"viewer"});
+        const std::string color = j.value("colorHex", std::string{"#61afef"});
+        CollabUser u;
+        u.userId = uid;
+        u.displayName = name;
+        u.role = parseRole(roleStr).value_or(ParticipantRole::Viewer);
+        u.connected = true;
+        u.colorHex = color;
+        if (!uid.empty()) {
+            members_[uid] = u;
+            emit membersUpdated(members());
+        }
+        emit peerJoined(QString::fromStdString(uid),
+                        QString::fromStdString(name),
+                        QString::fromStdString(roleStr));
         return;
     }
 
     if (type == "PEER_LEFT") {
-        emit peerLeft(QString::fromStdString(j.value("userId", std::string{})),
-                      QString::fromStdString(j.value("displayName", std::string{})));
+        const std::string uid = j.value("userId", std::string{});
+        const std::string name = j.value("displayName", std::string{});
+        if (auto mIt = members_.find(uid); mIt != members_.end()) {
+            mIt->second.connected = false;
+            emit membersUpdated(members());
+        }
+        emit peerLeft(QString::fromStdString(uid), QString::fromStdString(name));
         return;
     }
 }

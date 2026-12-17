@@ -1,4 +1,5 @@
 #include "MainWindow.hpp"
+#include "collab/CollabPanelWidget.hpp"
 #include "debugger/DebuggerWidget.hpp"
 #include "debugger/GdbMiAdapter.hpp"
 #include "editor/FindReplaceBar.hpp"
@@ -117,8 +118,42 @@ MainWindow::MainWindow(QWidget* parent)
         }
     });
     connect(collabClient_.get(), &forge::collab::CollabClient::errorReceived, this,
-            [this](const QString&, const QString& msg) {
+            [this](const QString& code, const QString& msg) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->appendLog(
+                        QStringLiteral("[%1] %2").arg(code, msg), true);
+                }
                 statusBar()->showMessage(QStringLiteral("Collab error: %1").arg(msg), 5000);
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::membersUpdated, this,
+            [this](const std::vector<forge::collab::CollabUser>& members) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->setMembers(members);
+                }
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::fileOpCommitted, this,
+            [this](const forge::collab::CollabFileOp& op) {
+                applyRemoteFileOp(op);
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::activeFileChanged, this,
+            [this](const QString&, const QString& name, const QString&, const QString& docId) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->appendLog(
+                        QStringLiteral("%1 switched active file to %2").arg(name, docId));
+                }
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::peerJoined, this,
+            [this](const QString&, const QString& name, const QString& role) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->appendLog(
+                        QStringLiteral("%1 joined (%2)").arg(name, role));
+                }
+            });
+    connect(collabClient_.get(), &forge::collab::CollabClient::peerLeft, this,
+            [this](const QString&, const QString& name) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->appendLog(QStringLiteral("%1 went offline").arg(name));
+                }
             });
     connect(collabClient_.get(), &forge::collab::CollabClient::documentTextUpdated, this,
             [this](const QString& docId, const QString& fullText) {
@@ -137,11 +172,20 @@ MainWindow::MainWindow(QWidget* parent)
             });
     connect(collabClient_.get(), &forge::collab::CollabClient::presenceUpdated, this,
             [this](const forge::collab::CursorPresence& pres) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->updatePresence(pres);
+                }
                 for (int i = 0; i < editorTabs_->count(); ++i) {
                     if (auto* ed = editorAt(i)) {
                         if (relativeDocIdForPath(editorTabs_->tabToolTip(i)) == pres.docId) {
                             ed->setRemoteCursorIndicator(
-                                QString::fromStdString(pres.userId), pres.line);
+                                QString::fromStdString(pres.userId),
+                                pres.line,
+                                QString::fromStdString(pres.colorHex),
+                                pres.selStartLine,
+                                pres.selStartColumn,
+                                pres.selEndLine,
+                                pres.selEndColumn);
                         }
                     }
                 }
@@ -590,6 +634,9 @@ void MainWindow::setupBottomPanelDock() {
     gitPanelWidget_ = new git::GitPanelWidget(bottomTabs_);
     bottomTabs_->addTab(gitPanelWidget_, QStringLiteral("Git"));
 
+    collabPanelWidget_ = new collab::CollabPanelWidget(bottomTabs_);
+    bottomTabs_->addTab(collabPanelWidget_, QStringLiteral("Collaborators"));
+
     connect(gitPanelWidget_, &git::GitPanelWidget::refreshRequested, this,
             &MainWindow::refreshGitStatus);
     connect(gitPanelWidget_, &git::GitPanelWidget::diffRequested, this,
@@ -833,6 +880,10 @@ void MainWindow::onNewFileRequested() {
     const QString createdPath = QString::fromStdString(result.path.string());
     explorerTree_->setCurrentIndex(fileModel_->index(createdPath));
     openFileInEditor(createdPath);
+    if (collabClient_ && collabClient_->isAuthenticated()) {
+        collabClient_->sendFileOp(
+            forge::collab::FileOpKind::CreateFile, relativeDocIdForPath(createdPath));
+    }
 }
 
 void MainWindow::onNewFolderRequested() {
@@ -858,10 +909,14 @@ void MainWindow::onNewFolderRequested() {
     }
 
     refreshExplorer();
-    const QModelIndex createdIndex =
-        fileModel_->index(QString::fromStdString(result.path.string()));
+    const QString createdDirPath = QString::fromStdString(result.path.string());
+    const QModelIndex createdIndex = fileModel_->index(createdDirPath);
     explorerTree_->setCurrentIndex(createdIndex);
     explorerTree_->expand(createdIndex.parent());
+    if (collabClient_ && collabClient_->isAuthenticated()) {
+        collabClient_->sendFileOp(
+            forge::collab::FileOpKind::CreateDir, relativeDocIdForPath(createdDirPath));
+    }
 }
 
 void MainWindow::onRenameEntryRequested() {
@@ -899,6 +954,11 @@ void MainWindow::onRenameEntryRequested() {
     refreshExplorer();
     explorerTree_->setCurrentIndex(fileModel_->index(updatedPath));
     statusBar()->showMessage(QStringLiteral("Renamed to %1").arg(updatedPath), 3000);
+    if (collabClient_ && collabClient_->isAuthenticated()) {
+        collabClient_->sendFileOp(forge::collab::FileOpKind::Rename,
+                                  relativeDocIdForPath(targetPath),
+                                  relativeDocIdForPath(updatedPath));
+    }
 }
 
 void MainWindow::onDeleteEntryRequested() {
@@ -935,6 +995,10 @@ void MainWindow::onDeleteEntryRequested() {
     }
     refreshExplorer();
     statusBar()->showMessage(QStringLiteral("Deleted %1").arg(info.fileName()), 3000);
+    if (collabClient_ && collabClient_->isAuthenticated()) {
+        collabClient_->sendFileOp(
+            forge::collab::FileOpKind::Delete, relativeDocIdForPath(targetPath));
+    }
 }
 
 void MainWindow::refreshExplorer() {
@@ -1060,10 +1124,8 @@ bool MainWindow::openFileInEditor(const QString& filePath) {
                     pres.docId = relativeDocIdForPath(filePath);
                     pres.line = line;
                     pres.column = column;
-                    pres.selStartLine = line;
-                    pres.selStartColumn = column;
-                    pres.selEndLine = line;
-                    pres.selEndColumn = column;
+                    editor->getSelectionRange(pres.selStartLine, pres.selStartColumn,
+                                              pres.selEndLine, pres.selEndColumn);
                     collabClient_->sendPresence(pres);
                 }
             });
@@ -1226,6 +1288,9 @@ void MainWindow::onEditorTabChanged(int index) {
         saveAction_->setEnabled(editor->isModified());
         statusCursorLabel_->setText(
             QStringLiteral("Ln %1, Col %2").arg(editor->cursorLine()).arg(editor->cursorColumn()));
+        if (collabClient_ && collabClient_->isAuthenticated()) {
+            collabClient_->sendActiveFile(relativeDocIdForPath(editorTabs_->tabToolTip(index)));
+        }
     } else {
         saveAction_->setEnabled(false);
         statusCursorLabel_->setText(QStringLiteral("Ln 1, Col 1"));
@@ -1916,6 +1981,86 @@ debugger::DebuggerWidget* MainWindow::debuggerPanel() const noexcept {
 
 git::GitPanelWidget* MainWindow::gitPanel() const noexcept {
     return gitPanelWidget_;
+}
+
+collab::CollabPanelWidget* MainWindow::collabPanel() const noexcept {
+    return collabPanelWidget_;
+}
+
+void MainWindow::applyRemoteFileOp(const forge::collab::CollabFileOp& op) {
+    if (!workspaceManager_.isOpen()) {
+        return;
+    }
+    const bool isSelf = collabClient_ && (op.authorUserId == collabClient_->userId());
+    if (collabPanelWidget_) {
+        collabPanelWidget_->appendLog(
+            QStringLiteral("File op: %1 %2%3")
+                .arg(QString::fromUtf8(forge::collab::toString(op.kind)))
+                .arg(QString::fromStdString(op.path))
+                .arg(op.newPath.empty() ? QString()
+                                        : QStringLiteral(" -> ") + QString::fromStdString(op.newPath)));
+    }
+    if (isSelf) {
+        return;
+    }
+
+    const auto root = workspaceManager_.current().rootPath;
+    std::error_code ec;
+    const auto absPath = root / std::filesystem::path(op.path);
+
+    if (op.kind == forge::collab::FileOpKind::CreateFile) {
+        if (!std::filesystem::exists(absPath, ec)) {
+            (void)workspaceManager_.createFile(absPath.parent_path(),
+                                               absPath.filename().string());
+            refreshExplorer();
+        }
+    } else if (op.kind == forge::collab::FileOpKind::CreateDir) {
+        if (!std::filesystem::exists(absPath, ec)) {
+            (void)workspaceManager_.createDirectory(absPath.parent_path(),
+                                                    absPath.filename().string());
+            refreshExplorer();
+        }
+    } else if (op.kind == forge::collab::FileOpKind::Rename) {
+        const auto absNew = root / std::filesystem::path(op.newPath);
+        if (std::filesystem::exists(absPath, ec) && !std::filesystem::exists(absNew, ec)) {
+            std::filesystem::create_directories(absNew.parent_path(), ec);
+            std::filesystem::rename(absPath, absNew, ec);
+            if (!ec) {
+                const QString oldQ = QString::fromStdString(absPath.string());
+                const QString newQ = QString::fromStdString(absNew.string());
+                const int tabIdx = findTabIndexForPath(oldQ);
+                if (tabIdx >= 0) {
+                    editorTabs_->setTabToolTip(tabIdx, newQ);
+                    if (auto* ed = editorAt(tabIdx)) {
+                        ed->configureForFile(newQ);
+                    }
+                    updateTabTitle(tabIdx);
+                }
+                refreshExplorer();
+            }
+        }
+    } else if (op.kind == forge::collab::FileOpKind::Delete) {
+        const QString targetQ = QString::fromStdString(absPath.string());
+        const int tabIdx = findTabIndexForPath(targetQ);
+        if (tabIdx >= 0) {
+            if (auto* ed = editorAt(tabIdx); ed && ed->isModified()) {
+                if (collabPanelWidget_) {
+                    collabPanelWidget_->appendLog(
+                        QStringLiteral("Preserved unsaved local changes for remotely deleted file: %1")
+                            .arg(QString::fromStdString(op.path)),
+                        true);
+                }
+                return;
+            }
+            QWidget* widget = editorTabs_->widget(tabIdx);
+            editorTabs_->removeTab(tabIdx);
+            widget->deleteLater();
+        }
+        if (std::filesystem::exists(absPath, ec)) {
+            (void)workspaceManager_.deleteEntry(absPath);
+            refreshExplorer();
+        }
+    }
 }
 
 forge::collab::CollabClient* MainWindow::collabClient() const noexcept {

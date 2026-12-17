@@ -91,6 +91,36 @@ bool isAllowed(ParticipantRole role, CollabAction action) noexcept {
     return false;
 }
 
+const char* toString(FileOpKind kind) noexcept {
+    switch (kind) {
+    case FileOpKind::CreateFile:
+        return "create_file";
+    case FileOpKind::CreateDir:
+        return "create_dir";
+    case FileOpKind::Rename:
+        return "rename";
+    case FileOpKind::Delete:
+        return "delete";
+    }
+    return "unknown";
+}
+
+std::optional<FileOpKind> parseFileOpKind(std::string_view text) noexcept {
+    if (text == "create_file") {
+        return FileOpKind::CreateFile;
+    }
+    if (text == "create_dir") {
+        return FileOpKind::CreateDir;
+    }
+    if (text == "rename") {
+        return FileOpKind::Rename;
+    }
+    if (text == "delete") {
+        return FileOpKind::Delete;
+    }
+    return std::nullopt;
+}
+
 std::string moduleVersion() noexcept {
     return "0.1.0";
 }

@@ -50,6 +50,7 @@ private:
         std::string workspaceId;
         std::string userId;
         std::string displayName;
+        std::string colorHex;
         ParticipantRole role{ParticipantRole::Viewer};
     };
 

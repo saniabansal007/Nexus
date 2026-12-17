@@ -138,6 +138,8 @@ qt_add_executable(forge_ui_workflow_tests
     ui_workflow_test.cpp
     ${CMAKE_SOURCE_DIR}/src/app/MainWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/app/MainWindow.hpp
+    ${CMAKE_SOURCE_DIR}/src/app/collab/CollabPanelWidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/collab/CollabPanelWidget.hpp
     ${CMAKE_SOURCE_DIR}/src/app/debugger/DebuggerWidget.cpp
     ${CMAKE_SOURCE_DIR}/src/app/debugger/DebuggerWidget.hpp
     ${CMAKE_SOURCE_DIR}/src/app/editor/FindReplaceBar.cpp

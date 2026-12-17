@@ -142,9 +142,28 @@ void QScintillaEditor::applyBaseAppearance() {
     sci_->setMarkerForegroundColor(QColor(0x61, 0xaf, 0xef), remoteCursorMarker_);
     sci_->setMarkerBackgroundColor(QColor(0x61, 0xaf, 0xef), remoteCursorMarker_);
 
-    const int marginMask = (1 << bpVerifiedMarker_) | (1 << bpPendingMarker_) |
-                           (1 << bpUnresolvedMarker_) | (1 << bpInvalidMarker_) |
-                           (1 << execArrowMarker_) | (1 << remoteCursorMarker_);
+    static constexpr const char* kPalette[] = {
+        "#e06c75", "#61afef", "#98c379", "#e5c07b", "#c678dd", "#56b6c2"
+    };
+    int marginMask = (1 << bpVerifiedMarker_) | (1 << bpPendingMarker_) |
+                     (1 << bpUnresolvedMarker_) | (1 << bpInvalidMarker_) |
+                     (1 << execArrowMarker_) | (1 << remoteCursorMarker_);
+    for (const char* hex : kPalette) {
+        const int id = sci_->markerDefine(QsciScintilla::VerticalLine);
+        if (id >= 0) {
+            const QColor c(QString::fromLatin1(hex));
+            sci_->setMarkerForegroundColor(c, id);
+            sci_->setMarkerBackgroundColor(c, id);
+            remoteColorMarkers_.push_back(id);
+            marginMask |= (1 << id);
+        }
+    }
+
+    remoteSelectionIndicator_ = sci_->indicatorDefine(QsciScintilla::StraightBoxIndicator);
+    if (remoteSelectionIndicator_ >= 0) {
+        sci_->setIndicatorForegroundColor(QColor(0x61, 0xaf, 0xef, 70), remoteSelectionIndicator_);
+    }
+
     sci_->setMarginMarkerMask(1, marginMask);
 
     // Indentation support.
@@ -200,6 +219,23 @@ int QScintillaEditor::cursorColumn() const {
     int col = 0;
     sci_->getCursorPosition(&line, &col);
     return col + 1;
+}
+
+void QScintillaEditor::getSelectionRange(int& lineFrom, int& colFrom,
+                                         int& lineTo, int& colTo) const {
+    if (sci_->hasSelectedText()) {
+        int lf = 0, cf = 0, lt = 0, ct = 0;
+        sci_->getSelection(&lf, &cf, &lt, &ct);
+        lineFrom = lf + 1;
+        colFrom = cf + 1;
+        lineTo = lt + 1;
+        colTo = ct + 1;
+    } else {
+        lineFrom = cursorLine();
+        colFrom = cursorColumn();
+        lineTo = lineFrom;
+        colTo = colFrom;
+    }
 }
 
 void QScintillaEditor::configureForFile(const QString& filePath) {
@@ -357,16 +393,52 @@ void QScintillaEditor::setReadOnly(bool readOnly) {
     sci_->setReadOnly(readOnly);
 }
 
-void QScintillaEditor::setRemoteCursorIndicator(const QString& peerId, int line) {
-    if (remoteCursorLines_.contains(peerId)) {
-        const int oldLine = remoteCursorLines_.take(peerId);
-        if (oldLine > 0) {
-            sci_->markerDelete(oldLine - 1, remoteCursorMarker_);
+void QScintillaEditor::setRemoteCursorIndicator(const QString& peerId,
+                                                int line,
+                                                const QString& colorHex,
+                                                int selStartLine,
+                                                int selStartCol,
+                                                int selEndLine,
+                                                int selEndCol) {
+    if (remoteCursorEntries_.contains(peerId)) {
+        const auto old = remoteCursorEntries_.take(peerId);
+        if (old.line > 0 && old.markerId >= 0) {
+            sci_->markerDelete(old.line - 1, old.markerId);
         }
     }
-    if (line > 0 && remoteCursorMarker_ >= 0) {
-        sci_->markerAdd(line - 1, remoteCursorMarker_);
-        remoteCursorLines_.insert(peerId, line);
+    if (remoteSelectionIndicator_ >= 0) {
+        const int lastLine = std::max(0, sci_->lines() - 1);
+        sci_->clearIndicatorRange(0, 0, lastLine, sci_->lineLength(lastLine),
+                                  remoteSelectionIndicator_);
+    }
+
+    int chosenMarker = remoteCursorMarker_;
+    if (!colorHex.isEmpty() && !remoteColorMarkers_.empty()) {
+        static const QStringList kPaletteHex{
+            QStringLiteral("#e06c75"), QStringLiteral("#61afef"), QStringLiteral("#98c379"),
+            QStringLiteral("#e5c07b"), QStringLiteral("#c678dd"), QStringLiteral("#56b6c2")
+        };
+        const qsizetype idx = kPaletteHex.indexOf(colorHex.toLower());
+        if (idx >= 0 && static_cast<std::size_t>(idx) < remoteColorMarkers_.size()) {
+            chosenMarker = remoteColorMarkers_[static_cast<std::size_t>(idx)];
+        }
+    }
+
+    if (line > 0 && chosenMarker >= 0) {
+        sci_->markerAdd(line - 1, chosenMarker);
+        remoteCursorEntries_.insert(peerId, RemotePresenceEntry{line, chosenMarker});
+    }
+
+    if (remoteSelectionIndicator_ >= 0 && selStartLine > 0 && selEndLine > 0 &&
+        (selStartLine != selEndLine || selStartCol != selEndCol)) {
+        if (!colorHex.isEmpty()) {
+            QColor c(colorHex);
+            c.setAlpha(75);
+            sci_->setIndicatorForegroundColor(c, remoteSelectionIndicator_);
+        }
+        sci_->fillIndicatorRange(selStartLine - 1, std::max(0, selStartCol - 1),
+                                 selEndLine - 1, std::max(0, selEndCol - 1),
+                                 remoteSelectionIndicator_);
     }
 }
 
@@ -374,7 +446,15 @@ void QScintillaEditor::clearRemoteCursorIndicators() {
     if (remoteCursorMarker_ >= 0) {
         sci_->markerDeleteAll(remoteCursorMarker_);
     }
-    remoteCursorLines_.clear();
+    for (const int id : remoteColorMarkers_) {
+        sci_->markerDeleteAll(id);
+    }
+    if (remoteSelectionIndicator_ >= 0) {
+        const int lastLine = std::max(0, sci_->lines() - 1);
+        sci_->clearIndicatorRange(0, 0, lastLine, sci_->lineLength(lastLine),
+                                  remoteSelectionIndicator_);
+    }
+    remoteCursorEntries_.clear();
 }
 
 QsciScintilla* QScintillaEditor::rawScintilla() const noexcept {

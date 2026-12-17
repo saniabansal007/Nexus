@@ -34,17 +34,30 @@ public:
     void openDocument(const std::string& docId, const std::string& initialContent = {});
     void submitLocalTextChange(const std::string& docId, const std::string& newText);
     void sendPresence(const CursorPresence& presence);
+    void sendFileOp(FileOpKind kind,
+                    const std::string& path,
+                    const std::string& newPath = {},
+                    std::optional<std::uint64_t> expectedVersion = std::nullopt);
+    void sendActiveFile(const std::string& docId);
 
     [[nodiscard]] bool isAuthenticated() const noexcept;
     [[nodiscard]] std::string userId() const;
+    [[nodiscard]] std::string colorHex() const;
     [[nodiscard]] ParticipantRole role() const noexcept;
     [[nodiscard]] std::string documentText(const std::string& docId) const;
     [[nodiscard]] std::shared_ptr<CrdtDocument> document(const std::string& docId) const;
+    [[nodiscard]] std::vector<CollabUser> members() const;
+    [[nodiscard]] std::vector<FileManifestEntry> manifest() const;
 
 signals:
     void authenticated(const QString& userId, const QString& role);
     void documentTextUpdated(const QString& docId, const QString& fullText);
     void presenceUpdated(const forge::collab::CursorPresence& presence);
+    void membersUpdated(const std::vector<forge::collab::CollabUser>& members);
+    void manifestSynced(const std::vector<forge::collab::FileManifestEntry>& entries);
+    void fileOpCommitted(const forge::collab::CollabFileOp& op);
+    void activeFileChanged(const QString& userId, const QString& displayName,
+                           const QString& colorHex, const QString& docId);
     void peerJoined(const QString& userId, const QString& displayName, const QString& role);
     void peerLeft(const QString& userId, const QString& displayName);
     void reconnecting(int attempt);
@@ -67,6 +80,7 @@ private:
     std::string inviteToken_;
     std::string displayName_;
     std::string userId_;
+    std::string colorHex_;
     ParticipantRole role_{ParticipantRole::Viewer};
 
     bool authenticated_{false};
@@ -76,6 +90,8 @@ private:
 
     std::unordered_map<std::string, std::shared_ptr<CrdtDocument>> docs_;
     std::unordered_map<std::string, std::string> pendingInitialContent_;
+    std::unordered_map<std::string, CollabUser> members_;
+    std::unordered_map<std::string, FileManifestEntry> manifest_;
 };
 
 } // namespace forge::collab

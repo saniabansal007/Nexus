@@ -36,6 +36,32 @@ std::string toHex(const unsigned char* data, std::size_t len) {
     return out;
 }
 
+std::string paletteColorForMember(std::size_t index) {
+    static constexpr const char* kPalette[] = {
+        "#e06c75", "#61afef", "#98c379", "#e5c07b", "#c678dd", "#56b6c2"
+    };
+    return kPalette[index % (sizeof(kPalette) / sizeof(kPalette[0]))];
+}
+
+bool isSafeRelativeWorkspacePath(std::string_view p) {
+    if (p.empty() || p.front() == '/' || p.find('\\') != std::string_view::npos) {
+        return false;
+    }
+    std::size_t pos = 0;
+    while (pos < p.size()) {
+        std::size_t slash = p.find('/', pos);
+        if (slash == std::string_view::npos) {
+            slash = p.size();
+        }
+        const std::string_view seg = p.substr(pos, slash - pos);
+        if (seg.empty() || seg == "." || seg == "..") {
+            return false;
+        }
+        pos = slash + 1;
+    }
+    return true;
+}
+
 } // namespace
 
 void CollabSessionManager::setLogCallback(LogCallback callback) {
@@ -62,7 +88,7 @@ std::string CollabSessionManager::currentTimestampIso() {
     const std::time_t tt = std::chrono::system_clock::to_time_t(now);
     std::tm tm{};
     ::gmtime_r(&tt, &tm);
-    char buf[32]{};
+    char buf[64]{};
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                   tm.tm_hour, tm.tm_min, tm.tm_sec);
@@ -100,8 +126,8 @@ WorkspaceCreateResult CollabSessionManager::createWorkspace(const std::string& n
     ws.workspaceId = generateUuid();
     ws.name = name;
     ws.ownerUserId = generateUuid();
-    ws.members[ws.ownerUserId] =
-        CollabUser{ws.ownerUserId, ownerDisplayName, ParticipantRole::Host, true};
+    ws.members[ws.ownerUserId] = CollabUser{
+        ws.ownerUserId, ownerDisplayName, ParticipantRole::Host, true, paletteColorForMember(0), ""};
 
     res.ok = true;
     res.workspaceId = ws.workspaceId;
@@ -235,8 +261,8 @@ AuthJoinResult CollabSessionManager::authenticateJoin(
         ws.members[assignedUserId].connected = true;
     } else {
         assignedUserId = generateUuid();
-        ws.members[assignedUserId] =
-            CollabUser{assignedUserId, displayName, inv.role, true};
+        ws.members[assignedUserId] = CollabUser{
+            assignedUserId, displayName, inv.role, true, paletteColorForMember(ws.members.size()), ""};
     }
     inv.used = true;
 
@@ -244,6 +270,7 @@ AuthJoinResult CollabSessionManager::authenticateJoin(
     res.workspaceId = workspaceId;
     res.userId = assignedUserId;
     res.displayName = displayName;
+    res.colorHex = ws.members[assignedUserId].colorHex;
     res.role = ws.members[assignedUserId].role;
 
     recordLog("INFO", "auth_succeeded", workspaceId, assignedUserId,
@@ -342,7 +369,8 @@ bool CollabSessionManager::validateIncomingMessage(std::string_view rawText,
     const std::string type = parsedOut["type"].get<std::string>();
     if (type != "AUTH_JOIN" && type != "ACTION_REQUEST" && type != "CREATE_INVITE" &&
         type != "CHANGE_ROLE" && type != "PING" && type != "DOC_OPEN" &&
-        type != "DOC_SYNC_SV" && type != "DOC_UPDATE" && type != "PRESENCE_UPDATE") {
+        type != "DOC_SYNC_SV" && type != "DOC_UPDATE" && type != "PRESENCE_UPDATE" &&
+        type != "FILE_OP_REQUEST" && type != "ACTIVE_FILE_UPDATE") {
         errorOut = "Unknown message type: " + type;
         return false;
     }
@@ -423,6 +451,145 @@ std::shared_ptr<CrdtDocument> CollabSessionManager::findDocument(
     }
     auto docIt = wsIt->second.documents.find(docId);
     return docIt == wsIt->second.documents.end() ? nullptr : docIt->second;
+}
+
+bool CollabSessionManager::applyFileOp(const std::string& workspaceId,
+                                       const std::string& userId,
+                                       FileOpKind kind,
+                                       const std::string& path,
+                                       const std::string& newPath,
+                                       std::optional<std::uint64_t> expectedVersion,
+                                       CollabFileOp& opOut,
+                                       std::string& errorCodeOut,
+                                       std::string& errorOut) {
+    errorCodeOut.clear();
+    errorOut.clear();
+
+    if (!authorizeAction(workspaceId, userId, CollabAction::ManageFiles, errorOut)) {
+        errorCodeOut = "PERMISSION_DENIED";
+        return false;
+    }
+    if (!isSafeRelativeWorkspacePath(path)) {
+        errorCodeOut = "INVALID_PATH";
+        errorOut = "Invalid workspace-relative path: " + path;
+        return false;
+    }
+    if (kind == FileOpKind::Rename && !isSafeRelativeWorkspacePath(newPath)) {
+        errorCodeOut = "INVALID_PATH";
+        errorOut = "Invalid target path for rename: " + newPath;
+        return false;
+    }
+
+    auto wsIt = workspaces_.find(workspaceId);
+    if (wsIt == workspaces_.end()) {
+        errorCodeOut = "WORKSPACE_NOT_FOUND";
+        errorOut = "Workspace not found.";
+        return false;
+    }
+    auto& ws = wsIt->second;
+
+    opOut = CollabFileOp{};
+    opOut.kind = kind;
+    opOut.path = path;
+    opOut.newPath = newPath;
+    opOut.authorUserId = userId;
+
+    if (kind == FileOpKind::CreateFile || kind == FileOpKind::CreateDir) {
+        if (ws.manifestByPath.contains(path)) {
+            errorCodeOut = "FILE_CONFLICT";
+            errorOut = "Path already exists in workspace: " + path;
+            recordLog("WARN", "file_op_conflict", workspaceId, userId, errorOut);
+            return false;
+        }
+        FileManifestEntry entry;
+        entry.docId = (kind == FileOpKind::CreateFile) ? path : generateUuid();
+        entry.path = path;
+        entry.isDirectory = (kind == FileOpKind::CreateDir);
+        entry.version = 1;
+        ws.manifestByPath.emplace(path, entry);
+        if (!entry.isDirectory && !ws.documents.contains(entry.docId)) {
+            ws.documents.emplace(entry.docId, std::make_shared<CrdtDocument>());
+        }
+        opOut.docId = entry.docId;
+        opOut.version = entry.version;
+    } else if (kind == FileOpKind::Rename) {
+        if (path == newPath) {
+            errorCodeOut = "INVALID_PATH";
+            errorOut = "Source and target paths are identical.";
+            return false;
+        }
+        auto srcIt = ws.manifestByPath.find(path);
+        if (srcIt == ws.manifestByPath.end()) {
+            errorCodeOut = "FILE_CONFLICT";
+            errorOut = "Source path no longer exists (concurrent rename or delete): " + path;
+            recordLog("WARN", "file_op_conflict", workspaceId, userId, errorOut);
+            return false;
+        }
+        if (expectedVersion.has_value() && srcIt->second.version != *expectedVersion) {
+            errorCodeOut = "FILE_CONFLICT";
+            errorOut = "Concurrent modification detected on path: " + path;
+            recordLog("WARN", "file_op_conflict", workspaceId, userId, errorOut);
+            return false;
+        }
+        if (ws.manifestByPath.contains(newPath)) {
+            errorCodeOut = "FILE_CONFLICT";
+            errorOut = "Destination path already exists: " + newPath;
+            recordLog("WARN", "file_op_conflict", workspaceId, userId, errorOut);
+            return false;
+        }
+        FileManifestEntry moved = std::move(srcIt->second);
+        ws.manifestByPath.erase(srcIt);
+        moved.path = newPath;
+        moved.version += 1;
+        opOut.docId = moved.docId;
+        opOut.version = moved.version;
+        ws.manifestByPath.emplace(newPath, std::move(moved));
+    } else if (kind == FileOpKind::Delete) {
+        auto srcIt = ws.manifestByPath.find(path);
+        if (srcIt == ws.manifestByPath.end()) {
+            errorCodeOut = "FILE_CONFLICT";
+            errorOut = "Path already deleted or missing: " + path;
+            recordLog("WARN", "file_op_conflict", workspaceId, userId, errorOut);
+            return false;
+        }
+        if (expectedVersion.has_value() && srcIt->second.version != *expectedVersion) {
+            errorCodeOut = "FILE_CONFLICT";
+            errorOut = "Concurrent modification detected before delete: " + path;
+            recordLog("WARN", "file_op_conflict", workspaceId, userId, errorOut);
+            return false;
+        }
+        opOut.docId = srcIt->second.docId;
+        opOut.version = srcIt->second.version + 1;
+        ws.manifestByPath.erase(srcIt);
+    }
+
+    opOut.seq = ws.nextFileOpSeq++;
+    ws.fileOpLog.push_back(opOut);
+    recordLog("INFO", "file_op_committed", workspaceId, userId,
+              std::string(toString(kind)) + " " + path +
+                  (newPath.empty() ? "" : " -> " + newPath));
+    return true;
+}
+
+bool CollabSessionManager::setActiveDocument(const std::string& workspaceId,
+                                             const std::string& userId,
+                                             const std::string& docId,
+                                             std::string& errorOut) {
+    if (!authorizeAction(workspaceId, userId, CollabAction::ReadWorkspace, errorOut)) {
+        return false;
+    }
+    auto wsIt = workspaces_.find(workspaceId);
+    if (wsIt == workspaces_.end()) {
+        errorOut = "Workspace not found.";
+        return false;
+    }
+    auto memberIt = wsIt->second.members.find(userId);
+    if (memberIt == wsIt->second.members.end()) {
+        errorOut = "Member not found.";
+        return false;
+    }
+    memberIt->second.activeDocId = docId;
+    return true;
 }
 
 const CollabWorkspace* CollabSessionManager::findWorkspace(

@@ -8,6 +8,8 @@ qt_add_executable(forge_app
     MainWindow.hpp
     Theme.cpp
     Theme.hpp
+    collab/CollabPanelWidget.cpp
+    collab/CollabPanelWidget.hpp
     debugger/DebuggerWidget.cpp
     debugger/DebuggerWidget.hpp
     editor/FindReplaceBar.cpp

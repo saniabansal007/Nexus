@@ -1,4 +1,5 @@
 #include "app/MainWindow.hpp"
+#include "app/collab/CollabPanelWidget.hpp"
 #include "app/debugger/DebuggerWidget.hpp"
 #include "app/editor/IEditorView.hpp"
 #include "app/execution/BuildOutputWidget.hpp"
@@ -408,6 +409,88 @@ private slots:
         hostWin.onLeaveCollabSessionRequested();
         QVERIFY(!hostWin.collabServer()->isListening());
         QVERIFY(!hostWin.collabClient()->isAuthenticated());
+    }
+
+    void collaboratorPanelShowsNamesOnlineStatusAndDistinctCursorColorsInUi() {
+        QTemporaryDir dirHost;
+        QTemporaryDir dirPeer;
+        QVERIFY(dirHost.isValid() && dirPeer.isValid());
+        const auto fileHost = std::filesystem::path(dirHost.path().toStdString()) / "one.cpp";
+        const auto filePeer = std::filesystem::path(dirPeer.path().toStdString()) / "one.cpp";
+        {
+            std::ofstream outH(fileHost);
+            outH << "int one = 1;\n";
+            std::ofstream outP(filePeer);
+            outP << "int one = 1;\n";
+        }
+
+        forge::app::MainWindow hostWin;
+        QVERIFY(hostWin.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(dirHost.path().toStdString())));
+        QVERIFY(hostWin.openFileInEditor(QString::fromStdString(fileHost.string())));
+        hostWin.onHostCollabSessionRequested(false);
+        QVERIFY(QTest::qWaitFor([&]() {
+            return hostWin.collabClient()->isAuthenticated();
+        }, 5'000));
+
+        forge::app::MainWindow peerWin;
+        QVERIFY(peerWin.openWorkspace(forge::workspace::WorkspaceInfo::fromPath(dirPeer.path().toStdString())));
+        QVERIFY(peerWin.openFileInEditor(QString::fromStdString(filePeer.string())));
+        peerWin.joinCollabSession(
+            hostWin.collabServer()->url(),
+            hostWin.hostedWorkspaceId().toStdString(),
+            hostWin.hostedEditorInviteToken().toStdString(),
+            "PeerUser");
+
+        QVERIFY(QTest::qWaitFor([&]() {
+            return hostWin.collabPanel()->collaboratorCount() >= 2 &&
+                   peerWin.collabPanel()->collaboratorCount() >= 2;
+        }, 5'000));
+
+        QCOMPARE(hostWin.collabPanel()->collaboratorStatus(QStringLiteral("Host")),
+                 QStringLiteral("Online"));
+        QCOMPARE(hostWin.collabPanel()->collaboratorStatus(QStringLiteral("PeerUser")),
+                 QStringLiteral("Online"));
+
+        const QString hostColor = hostWin.collabPanel()->collaboratorColorHex(QStringLiteral("Host"));
+        const QString peerColor =
+            hostWin.collabPanel()->collaboratorColorHex(QStringLiteral("PeerUser"));
+        QVERIFY(!hostColor.isEmpty() && !peerColor.isEmpty());
+        QVERIFY(hostColor != peerColor);
+
+        // Verify active file + cursor presence show in UI.
+        hostWin.collabClient()->sendActiveFile("one.cpp");
+        forge::collab::CursorPresence pres;
+        pres.docId = "one.cpp";
+        pres.line = 1;
+        pres.column = 5;
+        pres.selStartLine = 1;
+        pres.selStartColumn = 5;
+        pres.selEndLine = 1;
+        pres.selEndColumn = 8;
+        hostWin.collabClient()->sendPresence(pres);
+        const bool gotPresence = QTest::qWaitFor([&]() {
+            return peerWin.collabPanel()->collaboratorActiveFile(QStringLiteral("Host")) ==
+                       QStringLiteral("one.cpp") &&
+                   peerWin.collabPanel()->collaboratorCursorText(QStringLiteral("Host"))
+                       .contains(QStringLiteral("sel 1:5-1:8"));
+        }, 5'000);
+        QVERIFY2(gotPresence, qPrintable(QStringLiteral("active=%1 cursor=%2 log=\n%3")
+                                             .arg(peerWin.collabPanel()->collaboratorActiveFile(QStringLiteral("Host")))
+                                             .arg(peerWin.collabPanel()->collaboratorCursorText(QStringLiteral("Host")))
+                                             .arg(peerWin.collabPanel()->activityLogText())));
+
+        // Verify remote delete does not overwrite/discard unsaved local edits in PeerUser.
+        peerWin.currentEditor()->setText(QStringLiteral("// unsaved local work\n"));
+        QVERIFY(peerWin.currentEditor()->isModified());
+        hostWin.collabClient()->sendFileOp(forge::collab::FileOpKind::CreateFile, "one.cpp");
+        hostWin.collabClient()->sendFileOp(forge::collab::FileOpKind::Delete, "one.cpp");
+        QVERIFY(QTest::qWaitFor([&]() {
+            return peerWin.collabPanel()->activityLogText().contains(
+                QStringLiteral("Preserved unsaved local changes"));
+        }, 5'000));
+        QCOMPARE(peerWin.currentEditor()->text(), QStringLiteral("// unsaved local work\n"));
+
+        hostWin.onLeaveCollabSessionRequested();
     }
 };
 

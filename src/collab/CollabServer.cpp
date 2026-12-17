@@ -106,7 +106,7 @@ void CollabServer::onNewConnection() {
         if (!socket) {
             continue;
         }
-        clients_.emplace(socket, ClientConnection{socket, false, "", "", "",
+        clients_.emplace(socket, ClientConnection{socket, false, "", "", "", "",
                                                   ParticipantRole::Viewer});
 
         connect(socket, &QWebSocket::textMessageReceived,
@@ -182,14 +182,41 @@ void CollabServer::onTextMessageReceived(const QString& message) {
         clientIt->second.workspaceId = auth.workspaceId;
         clientIt->second.userId = auth.userId;
         clientIt->second.displayName = auth.displayName;
+        clientIt->second.colorHex = auth.colorHex;
         clientIt->second.role = auth.role;
+
+        nlohmann::json membersJson = nlohmann::json::array();
+        nlohmann::json manifestJson = nlohmann::json::array();
+        if (const auto* wsPtr = sessionManager_.findWorkspace(auth.workspaceId)) {
+            for (const auto& [_, member] : wsPtr->members) {
+                membersJson.push_back({
+                    {"userId", member.userId},
+                    {"displayName", member.displayName},
+                    {"role", toString(member.role)},
+                    {"connected", member.connected},
+                    {"colorHex", member.colorHex},
+                    {"activeDocId", member.activeDocId}
+                });
+            }
+            for (const auto& [_, entry] : wsPtr->manifestByPath) {
+                manifestJson.push_back({
+                    {"docId", entry.docId},
+                    {"path", entry.path},
+                    {"isDirectory", entry.isDirectory},
+                    {"version", entry.version}
+                });
+            }
+        }
 
         sendJson(socket, {
             {"type", "AUTH_OK"},
             {"workspaceId", auth.workspaceId},
             {"userId", auth.userId},
             {"displayName", auth.displayName},
-            {"role", toString(auth.role)}
+            {"colorHex", auth.colorHex},
+            {"role", toString(auth.role)},
+            {"members", membersJson},
+            {"manifest", manifestJson}
         });
 
         broadcastToWorkspace(auth.workspaceId, {
@@ -197,6 +224,8 @@ void CollabServer::onTextMessageReceived(const QString& message) {
             {"workspaceId", auth.workspaceId},
             {"userId", auth.userId},
             {"displayName", auth.displayName},
+            {"colorHex", auth.colorHex},
+            {"connected", true},
             {"role", toString(auth.role)}
         }, socket);
         return;
@@ -382,6 +411,7 @@ void CollabServer::onTextMessageReceived(const QString& message) {
         CursorPresence pres;
         pres.userId = conn.userId;
         pres.displayName = conn.displayName;
+        pres.colorHex = conn.colorHex;
         pres.docId = payload.value("docId", std::string{});
         pres.line = payload.value("line", 1);
         pres.column = payload.value("column", 1);
@@ -396,6 +426,7 @@ void CollabServer::onTextMessageReceived(const QString& message) {
             {"type", "PRESENCE_UPDATE"},
             {"userId", pres.userId},
             {"displayName", pres.displayName},
+            {"colorHex", pres.colorHex},
             {"docId", pres.docId},
             {"line", pres.line},
             {"column", pres.column},
@@ -403,6 +434,60 @@ void CollabServer::onTextMessageReceived(const QString& message) {
             {"selStartColumn", pres.selStartColumn},
             {"selEndLine", pres.selEndLine},
             {"selEndColumn", pres.selEndColumn}
+        }, socket);
+        return;
+    }
+
+    if (type == "FILE_OP_REQUEST") {
+        const std::string kindStr = payload.value("kind", std::string{});
+        const auto kindOpt = parseFileOpKind(kindStr);
+        if (!kindOpt.has_value()) {
+            sendError(socket, "INVALID_FILE_OP", "Unknown file operation kind: " + kindStr);
+            return;
+        }
+        const std::string path = payload.value("path", std::string{});
+        const std::string newPath = payload.value("newPath", std::string{});
+        std::optional<std::uint64_t> expectedVersion;
+        if (payload.contains("expectedVersion") && payload["expectedVersion"].is_number_unsigned()) {
+            expectedVersion = payload["expectedVersion"].get<std::uint64_t>();
+        }
+
+        CollabFileOp op;
+        std::string errCode;
+        std::string errMsg;
+        if (!sessionManager_.applyFileOp(conn.workspaceId, conn.userId, *kindOpt,
+                                         path, newPath, expectedVersion,
+                                         op, errCode, errMsg)) {
+            sendError(socket, errCode, errMsg);
+            return;
+        }
+
+        broadcastToWorkspace(conn.workspaceId, {
+            {"type", "FILE_OP_COMMITTED"},
+            {"seq", op.seq},
+            {"kind", toString(op.kind)},
+            {"docId", op.docId},
+            {"path", op.path},
+            {"newPath", op.newPath},
+            {"version", op.version},
+            {"authorUserId", op.authorUserId}
+        });
+        return;
+    }
+
+    if (type == "ACTIVE_FILE_UPDATE") {
+        const std::string docId = payload.value("docId", std::string{});
+        std::string err;
+        if (!sessionManager_.setActiveDocument(conn.workspaceId, conn.userId, docId, err)) {
+            sendError(socket, "PERMISSION_DENIED", err);
+            return;
+        }
+        broadcastToWorkspace(conn.workspaceId, {
+            {"type", "ACTIVE_FILE_CHANGED"},
+            {"userId", conn.userId},
+            {"displayName", conn.displayName},
+            {"colorHex", conn.colorHex},
+            {"docId", docId}
         }, socket);
         return;
     }

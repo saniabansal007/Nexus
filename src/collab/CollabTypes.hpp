@@ -47,16 +47,46 @@ struct InvitationToken {
     bool used{false};
 };
 
+enum class FileOpKind {
+    CreateFile,
+    CreateDir,
+    Rename,
+    Delete
+};
+
+[[nodiscard]] const char* toString(FileOpKind kind) noexcept;
+[[nodiscard]] std::optional<FileOpKind> parseFileOpKind(std::string_view text) noexcept;
+
+struct FileManifestEntry {
+    std::string docId;
+    std::string path;
+    bool isDirectory{false};
+    std::uint64_t version{1};
+};
+
+struct CollabFileOp {
+    std::uint64_t seq{0};
+    FileOpKind kind{FileOpKind::CreateFile};
+    std::string docId;
+    std::string path;
+    std::string newPath;
+    std::uint64_t version{1};
+    std::string authorUserId;
+};
+
 struct CollabUser {
     std::string userId;
     std::string displayName;
     ParticipantRole role{ParticipantRole::Viewer};
     bool connected{true};
+    std::string colorHex;
+    std::string activeDocId;
 };
 
 struct CursorPresence {
     std::string userId;
     std::string displayName;
+    std::string colorHex;
     std::string docId;
     int line{1};
     int column{1};
@@ -73,6 +103,9 @@ struct CollabWorkspace {
     std::unordered_map<std::string, CollabUser> members;
     std::unordered_map<std::string, InvitationToken> invitations;
     std::unordered_map<std::string, std::shared_ptr<CrdtDocument>> documents;
+    std::unordered_map<std::string, FileManifestEntry> manifestByPath;
+    std::vector<CollabFileOp> fileOpLog;
+    std::uint64_t nextFileOpSeq{1};
 };
 
 struct CollabLogEntry {

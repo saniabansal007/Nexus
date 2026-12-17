@@ -32,6 +32,7 @@ struct AuthJoinResult {
     std::string workspaceId;
     std::string userId;
     std::string displayName;
+    std::string colorHex;
     ParticipantRole role{ParticipantRole::Viewer};
     std::string errorCode;
     std::string error;
@@ -96,6 +97,21 @@ public:
     [[nodiscard]] std::shared_ptr<CrdtDocument> findDocument(
         const std::string& workspaceId,
         const std::string& docId) const;
+
+    [[nodiscard]] bool applyFileOp(const std::string& workspaceId,
+                                   const std::string& userId,
+                                   FileOpKind kind,
+                                   const std::string& path,
+                                   const std::string& newPath,
+                                   std::optional<std::uint64_t> expectedVersion,
+                                   CollabFileOp& opOut,
+                                   std::string& errorCodeOut,
+                                   std::string& errorOut);
+
+    [[nodiscard]] bool setActiveDocument(const std::string& workspaceId,
+                                         const std::string& userId,
+                                         const std::string& docId,
+                                         std::string& errorOut);
 
     void markDisconnected(const std::string& workspaceId, const std::string& userId);
 

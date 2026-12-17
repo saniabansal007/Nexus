@@ -44,6 +44,10 @@ namespace forge::app::git {
 class GitPanelWidget;
 } // namespace forge::app::git
 
+namespace forge::app::collab {
+class CollabPanelWidget;
+} // namespace forge::app::collab
+
 namespace forge::app {
 
 /// Main IDE desktop shell containing explorer, central editor, bottom panels, and status bar.
@@ -66,6 +70,7 @@ public:
     [[nodiscard]] execution::RunOutputWidget* runOutputPanel() const noexcept;
     [[nodiscard]] debugger::DebuggerWidget* debuggerPanel() const noexcept;
     [[nodiscard]] git::GitPanelWidget* gitPanel() const noexcept;
+    [[nodiscard]] collab::CollabPanelWidget* collabPanel() const noexcept;
     [[nodiscard]] forge::collab::CollabClient* collabClient() const noexcept;
     [[nodiscard]] forge::collab::CollabServer* collabServer() const noexcept;
     [[nodiscard]] QString hostedWorkspaceId() const;
@@ -144,6 +149,7 @@ private:
     void setExecutionLineInEditors(const std::string& filePath, std::uint32_t line);
 
     [[nodiscard]] std::string relativeDocIdForPath(const QString& filePath) const;
+    void applyRemoteFileOp(const forge::collab::CollabFileOp& op);
 
     forge::workspace::WorkspaceManager workspaceManager_;
     std::unique_ptr<forge::execution::IBuildService> buildService_;
@@ -197,6 +203,7 @@ private:
     execution::RunOutputWidget* runOutputWidget_{nullptr};
     debugger::DebuggerWidget* debuggerWidget_{nullptr};
     git::GitPanelWidget* gitPanelWidget_{nullptr};
+    collab::CollabPanelWidget* collabPanelWidget_{nullptr};
 
     QLabel* statusWorkspaceLabel_{nullptr};
     QLabel* statusCollabLabel_{nullptr};

@@ -30,6 +30,9 @@ private slots:
     void viewerCannotPushCrdtDocUpdateOverWebSocket();
     void reconnectRecoveryMergesOfflineEditsWithoutDataLoss();
     void twoSeparateCollabClientsEditSameFileAndSharePresence();
+    void simultaneousConflictingFileOpsResolveDeterministicallyWithoutOverwrite();
+    void fileCreateRenameDeleteAndActiveFileSyncOverWebSocket();
+    void reconnectSyncsMissedFileOpsAndCollaboratorStatus();
 };
 
 void ForgeCollabTest::createsWorkspaceIssuesExpiringTokensAndRejoinsWithStableIds() {
@@ -527,6 +530,160 @@ void ForgeCollabTest::twoSeparateCollabClientsEditSameFileAndSharePresence() {
         return a == b &&
                a.find("// Alice") != std::string::npos &&
                a.find("// Bob") != std::string::npos;
+    }, 5000));
+}
+
+void ForgeCollabTest::simultaneousConflictingFileOpsResolveDeterministicallyWithoutOverwrite() {
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+
+    const auto ws = server.sessionManager().createWorkspace("File Conflict WS", "Alice");
+    const auto inv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Editor, std::chrono::seconds(300));
+
+    CollabClient clientA;
+    CollabClient clientB;
+    clientA.setAutoReconnect(false);
+    clientB.setAutoReconnect(false);
+
+    std::vector<CollabFileOp> opsA;
+    std::vector<std::pair<QString, QString>> errorsB;
+    connect(&clientA, &CollabClient::fileOpCommitted, &clientA,
+            [&](const CollabFileOp& op) { opsA.push_back(op); });
+    connect(&clientB, &CollabClient::errorReceived, &clientB,
+            [&](const QString& code, const QString& msg) { errorsB.emplace_back(code, msg); });
+
+    clientA.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Alice");
+    clientB.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientA.isAuthenticated() && clientB.isAuthenticated();
+    }, 5000));
+
+    // Simultaneous create at the same path: first succeeds, second gets FILE_CONFLICT.
+    clientA.sendFileOp(FileOpKind::CreateFile, "race.cpp");
+    clientB.sendFileOp(FileOpKind::CreateFile, "race.cpp");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return opsA.size() >= 1 && !errorsB.empty();
+    }, 5000));
+    QCOMPARE(errorsB.back().first, QStringLiteral("FILE_CONFLICT"));
+
+    // Simultaneous rename of same source to two different names: first wins, second gets FILE_CONFLICT.
+    errorsB.clear();
+    clientA.sendFileOp(FileOpKind::Rename, "race.cpp", "alice_name.cpp");
+    clientB.sendFileOp(FileOpKind::Rename, "race.cpp", "bob_name.cpp");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return opsA.size() >= 2 && !errorsB.empty();
+    }, 5000));
+    QCOMPARE(errorsB.back().first, QStringLiteral("FILE_CONFLICT"));
+    QCOMPARE(opsA.back().newPath, std::string("alice_name.cpp"));
+
+    // Concurrent delete of already deleted file gets FILE_CONFLICT.
+    errorsB.clear();
+    clientA.sendFileOp(FileOpKind::Delete, "alice_name.cpp");
+    clientB.sendFileOp(FileOpKind::Delete, "alice_name.cpp");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return opsA.size() >= 3 && !errorsB.empty();
+    }, 5000));
+    QCOMPARE(errorsB.back().first, QStringLiteral("FILE_CONFLICT"));
+}
+
+void ForgeCollabTest::fileCreateRenameDeleteAndActiveFileSyncOverWebSocket() {
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+
+    const auto ws = server.sessionManager().createWorkspace("File Sync WS", "Alice");
+    const auto inv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Editor, std::chrono::seconds(300));
+
+    CollabClient clientA;
+    CollabClient clientB;
+    clientA.setAutoReconnect(false);
+    clientB.setAutoReconnect(false);
+
+    std::vector<CollabFileOp> opsB;
+    QString lastActiveByA;
+    connect(&clientB, &CollabClient::fileOpCommitted, &clientB,
+            [&](const CollabFileOp& op) { opsB.push_back(op); });
+    connect(&clientB, &CollabClient::activeFileChanged, &clientB,
+            [&](const QString&, const QString&, const QString&, const QString& docId) {
+                lastActiveByA = docId;
+            });
+
+    clientA.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Alice");
+    clientB.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientA.isAuthenticated() && clientB.isAuthenticated();
+    }, 5000));
+
+    clientA.sendFileOp(FileOpKind::CreateFile, "notes.txt");
+    QVERIFY(QTest::qWaitFor([&]() { return opsB.size() >= 1; }, 5000));
+    QCOMPARE(opsB[0].kind, FileOpKind::CreateFile);
+    QCOMPARE(opsB[0].path, std::string("notes.txt"));
+
+    clientA.sendActiveFile("notes.txt");
+    QVERIFY(QTest::qWaitFor([&]() { return lastActiveByA == QStringLiteral("notes.txt"); }, 5000));
+
+    clientA.sendFileOp(FileOpKind::Rename, "notes.txt", "docs.txt");
+    QVERIFY(QTest::qWaitFor([&]() { return opsB.size() >= 2; }, 5000));
+    QCOMPARE(opsB[1].kind, FileOpKind::Rename);
+    QCOMPARE(opsB[1].newPath, std::string("docs.txt"));
+
+    clientA.sendFileOp(FileOpKind::Delete, "docs.txt");
+    QVERIFY(QTest::qWaitFor([&]() { return opsB.size() >= 3; }, 5000));
+    QCOMPARE(opsB[2].kind, FileOpKind::Delete);
+    QVERIFY(clientB.manifest().empty());
+}
+
+void ForgeCollabTest::reconnectSyncsMissedFileOpsAndCollaboratorStatus() {
+    CollabServer server;
+    QVERIFY(server.start(QHostAddress::LocalHost, 0));
+
+    const auto ws = server.sessionManager().createWorkspace("Reconnect Manifest WS", "Alice");
+    const auto inv = server.sessionManager().createInvitation(
+        ws.workspaceId, ws.ownerUserId, ParticipantRole::Editor, std::chrono::seconds(300));
+
+    CollabClient clientA;
+    CollabClient clientB;
+    clientA.setAutoReconnect(false);
+    clientB.setAutoReconnect(false);
+
+    clientA.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Alice");
+    clientB.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+    QVERIFY(QTest::qWaitFor([&]() {
+        return clientA.isAuthenticated() && clientB.isAuthenticated();
+    }, 5000));
+
+    // Bob goes offline -> Alice sees Bob Offline.
+    clientB.disconnectFromSession();
+    QVERIFY(QTest::qWaitFor([&]() {
+        for (const auto& m : clientA.members()) {
+            if (m.displayName == "Bob" && !m.connected) {
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+
+    // Alice creates and renames files while Bob is offline.
+    clientA.sendFileOp(FileOpKind::CreateFile, "offline_created.cpp");
+    clientA.sendFileOp(FileOpKind::CreateFile, "old.cpp");
+    clientA.sendFileOp(FileOpKind::Rename, "old.cpp", "renamed.cpp");
+    QVERIFY(QTest::qWaitFor([&]() { return clientA.manifest().size() == 2; }, 5000));
+
+    // Bob reconnects -> receives full updated manifest and sees Alice Online.
+    clientB.connectAndJoin(server.url(), ws.workspaceId, inv.invitation.token, "Bob");
+    QVERIFY(QTest::qWaitFor([&]() {
+        if (!clientB.isAuthenticated()) {
+            return false;
+        }
+        const auto m = clientB.manifest();
+        bool hasCreated = false;
+        bool hasRenamed = false;
+        for (const auto& e : m) {
+            if (e.path == "offline_created.cpp") hasCreated = true;
+            if (e.path == "renamed.cpp") hasRenamed = true;
+        }
+        return hasCreated && hasRenamed;
     }, 5000));
 }
 

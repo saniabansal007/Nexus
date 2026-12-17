@@ -3,6 +3,7 @@
 #include "IEditorView.hpp"
 
 #include <QHash>
+#include <vector>
 
 class QsciScintilla;
 
@@ -25,6 +26,8 @@ public:
 
     [[nodiscard]] int cursorLine() const override;
     [[nodiscard]] int cursorColumn() const override;
+    void getSelectionRange(int& lineFrom, int& colFrom,
+                           int& lineTo, int& colTo) const override;
 
     void configureForFile(const QString& filePath) override;
 
@@ -42,7 +45,13 @@ public:
     void setExecutionLine(int line) override;
     void navigateToLine(int line) override;
     void setReadOnly(bool readOnly) override;
-    void setRemoteCursorIndicator(const QString& peerId, int line) override;
+    void setRemoteCursorIndicator(const QString& peerId,
+                                  int line,
+                                  const QString& colorHex = {},
+                                  int selStartLine = 0,
+                                  int selStartCol = 0,
+                                  int selEndLine = 0,
+                                  int selEndCol = 0) override;
     void clearRemoteCursorIndicators() override;
 
     /// Exposed for unit tests inspecting QScintilla configuration.
@@ -60,8 +69,14 @@ private:
     int execArrowMarker_{-1};
     int execLineBgMarker_{-1};
     int remoteCursorMarker_{-1};
+    int remoteSelectionIndicator_{-1};
     int currentExecLine_{-1};
-    QHash<QString, int> remoteCursorLines_;
+    struct RemotePresenceEntry {
+        int line{-1};
+        int markerId{-1};
+    };
+    QHash<QString, RemotePresenceEntry> remoteCursorEntries_;
+    std::vector<int> remoteColorMarkers_;
     QString lastSearchQuery_;
     bool lastSearchCaseSensitive_{false};
 };
