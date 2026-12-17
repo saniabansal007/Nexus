@@ -200,7 +200,9 @@ void GccClangBuildService::runBuildJob(BuildRequest request, BuildCallbacks call
         procReq.limits.maxCpuSeconds = 30;
         procReq.limits.maxFileSizeBytes = 64ULL * 1024ULL * 1024ULL;
         procReq.limits.maxOpenFiles = 256;
-        procReq.limits.maxProcesses = 64;
+        // Leave RLIMIT_NPROC unset (0): Linux counts it per host UID, so a low
+        // cap blocks bwrap clone() when the user's session already has >=64 threads.
+        procReq.limits.maxProcesses = 0;
 
         procReq.sandbox.enabled = true;
         procReq.sandbox.workspaceRoot = ws.current().rootPath;
